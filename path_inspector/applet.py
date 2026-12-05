@@ -27,9 +27,11 @@ from PyQt6.QtWidgets import (
 from ._support import (
     ColumnVisibilityController, MetadataHighlighter, NumericTableWidgetItem,
     STANDALONE_STYLESHEET, apply_metadata_font, export_records_dialog,
-    metadata_font_qss,
+    metadata_font_qss, TabStatusLabel, sources_metadata_stylesheet,
+    SOURCES_METADATA_ACCENT, SOURCES_METADATA_FOREGROUND,
 )
 from .selinux_context import check_selinux_context
+from .hex_page import PathHexPage, COLOUR_MODES
 from .path_data import (
     AccessRecord, IntegrityRecord, TargetIdentity, UsageNode, UsageSnapshot,
     evaluate_dac, extract_strings, find_hard_links, format_bytes, inspect_access,
@@ -39,7 +41,7 @@ from .path_data import (
 
 APPLET_ID = "linspectacles-path-inspector"
 APPLET_NAME = "Path Inspector"
-APPLET_VERSION = "0.0.14"
+APPLET_VERSION = "0.1.6"
 APPLET_AUTHOR = "brunonlinespace"
 APPLET_EDITOR = "brunonlinespace"
 APPLET_PUBLISHER = "brunonlinespace"
@@ -47,7 +49,8 @@ APPLET_ORGANIZATION_ID = "linspectacles"
 APPLET_ORGANIZATION_URL = "https://github.com/linspectacles/"
 APPLET_REPOSITORY = "https://github.com/linspectacles/path-inspector"
 MODES = ("access", "integrity", "usage")
-MODE_TITLES = {"access": "Access", "integrity": "Integrity", "usage": "Usage"}
+MODE_TITLES = {"access": "Access", "integrity": "Integrity", "usage": "Usage", "hex": "Hex"}
+ALL_TABS = MODES + ("hex",)
 
 COLUMNS = {
     "access": [
@@ -281,11 +284,7 @@ def _sources_canvas(owner):
         widget.setFont(font)
         widget.document().setDefaultFont(font)
         widget.setCurrentFont(font)
-    font_rule = metadata_font_qss(font) if font is not None else ""
-    widget.setStyleSheet(
-        "QTextEdit { " + font_rule +
-        " background-color: #151719; color: #dcdcdc; border: 1px solid #333333; }"
-    )
+    widget.setStyleSheet(sources_metadata_stylesheet(font or widget.font()))
     return widget
 
 
@@ -308,6 +307,16 @@ def _populate_sources(widget):
         ("Integrity", [
             "File bytes for SHA-256, direct ELF parsing, xattrs, inode/link identity, and target-scoped read-only RPM/dpkg package metadata where available.",
             "No global package audit and no network reputation service.",
+        ]),
+        ("Hex", [
+            "Beespector read-only ByteSource and virtualised HexView inspect regular files inventoried from the selected Path Inspector target.",
+            "Inspect Hex is the single inventory action: selected files produce one row, and directory targets prompt whether to include subdirectories (Yes/No/Cancel, default No). Directory scans never follow symbolic links or cross devices.",
+            "Selecting an inventory row immediately displays its hex content; files are verified against their inventory snapshot before reading.",
+            "ByteSource uses O_RDONLY with defensive nonblocking opening and source-identity checks before and after non-empty reads.",
+            "F4: Metadata... inspects the currently selected inventory file for likely file signatures and bounded embedded metadata: PNG, JPEG, GIF, ELF, PE, SQLite, RIFF/WAV, PDF and ZIP-family.",
+            "ZIP central-directory inspection is bounded to 20,000 entries and 8 MiB; no archive contents are extracted.",
+            "The hex canvas supports 8/16/32 bytes per row, LinSpectacles Metadata/Character Classes/Detected Strings colours, and optional Offset/ASCII columns.",
+            "A signature is a likely file-format match, not cryptographic trust, authenticity or complete format validation.",
         ]),
         ("Usage", [
             "scandir/lstat, st_size and st_blocks.",
@@ -351,8 +360,34 @@ class PathOptionsDialog(QDialog):
 
         appearance=QWidget(); al=QVBoxLayout(appearance); al.setContentsMargins(12,12,12,12); al.setSpacing(10)
         h=QLabel("Appearance"); f=h.font(); f.setBold(True); h.setFont(f); al.addWidget(h)
-        note=QLabel("F3 shows or hides Metadata Details, Ctrl+L toggles Horizontal/Vertical, Ctrl+/ opens Options, and Shift+F5 repeats the active tab's last deliberate inspection operation."); note.setWordWrap(True); al.addWidget(note)
-        row=QHBoxLayout(); row.addWidget(QLabel("Metadata layout:")); combo=QComboBox(); combo.addItems(["Horizontal","Vertical"]); combo.setCurrentText("Vertical" if owner.details_orientation=="vertical" else "Horizontal"); combo.currentTextChanged.connect(lambda t: owner.set_details_orientation(t.lower(), persist=True)); row.addWidget(combo); row.addStretch(1); al.addLayout(row); al.addStretch(1); tabs.addTab(appearance,"Appearance")
+        note=QLabel("F3 shows/hides the active details/Hex Content pane; Ctrl+L changes the inventory/pane layout; F4 opens Hex Metadata...; Ctrl+/ opens Options; Shift+F5 refreshes the active perspective."); note.setWordWrap(True); al.addWidget(note)
+        row=QHBoxLayout(); row.addWidget(QLabel("Metadata layout:")); combo=QComboBox(); combo.addItems(["Horizontal","Vertical"]); combo.setCurrentText("Vertical" if owner.details_orientation=="vertical" else "Horizontal"); combo.currentTextChanged.connect(lambda t: owner.set_details_orientation(t.lower(), persist=True)); row.addWidget(combo); row.addStretch(1); al.addLayout(row)
+        hex_heading = QLabel("Hex Content")
+        f = hex_heading.font(); f.setBold(True); hex_heading.setFont(f)
+        al.addWidget(hex_heading)
+        byte_row = QHBoxLayout(); byte_row.addWidget(QLabel("Bytes per row:"))
+        byte_combo = QComboBox()
+        for amount in (8, 16, 32): byte_combo.addItem(str(amount), amount)
+        byte_combo.setCurrentIndex(byte_combo.findData(owner.hex_page.bytes_per_row))
+        byte_combo.currentIndexChanged.connect(lambda i: owner.hex_page.set_bytes_per_row(byte_combo.itemData(i)))
+        byte_row.addWidget(byte_combo); byte_row.addStretch(1); al.addLayout(byte_row)
+        colour_row = QHBoxLayout(); colour_row.addWidget(QLabel("Hex colour scheme:"))
+        colour_combo = QComboBox()
+        for label, key in COLOUR_MODES: colour_combo.addItem(label, key)
+        colour_combo.setCurrentIndex(colour_combo.findData(owner.hex_page.colour_mode))
+        colour_combo.currentIndexChanged.connect(lambda i: owner.hex_page.set_colour_mode(colour_combo.itemData(i)))
+        colour_row.addWidget(colour_combo); colour_row.addStretch(1); al.addLayout(colour_row)
+        show_offset = QCheckBox("Show Offset")
+        show_offset.setChecked(owner.hex_page.show_offset)
+        show_offset.toggled.connect(owner.hex_page.set_show_offset)
+        al.addWidget(show_offset)
+        show_ascii = QCheckBox("Show ASCII")
+        show_ascii.setChecked(owner.hex_page.show_ascii)
+        show_ascii.toggled.connect(owner.hex_page.set_show_ascii)
+        al.addWidget(show_ascii)
+        desc = QLabel("These settings affect Hex Content only. Character Classes colours bytes by ASCII class; Detected Strings highlights printable ASCII runs of four or more bytes.")
+        desc.setWordWrap(True); al.addWidget(desc)
+        al.addStretch(1); tabs.addTab(appearance,"Appearance")
 
         behavior=QWidget(); bl=QVBoxLayout(behavior); bl.setContentsMargins(12,12,12,12); bl.setSpacing(10)
         bh=QLabel("Inspection Behaviour"); bf=bh.font(); bf.setBold(True); bh.setFont(bf); bl.addWidget(bh)
@@ -373,8 +408,8 @@ class PathOptionsDialog(QDialog):
 
         export_page=QWidget(); el=QVBoxLayout(export_page); el.setContentsMargins(12,12,12,12); el.setSpacing(10)
         eh=QLabel("Export"); ef=eh.font(); ef.setBold(True); eh.setFont(ef); el.addWidget(eh)
-        en=QLabel("Export the currently visible rows of the active tab. Export uses only the completed snapshot already in memory and does not read files, hash content, query package data or rescan directories."); en.setWordWrap(True); el.addWidget(en); el.addStretch(1)
-        er=QHBoxLayout(); er.addStretch(1); eb=QPushButton("Export…"); eb.clicked.connect(owner.export_active_mode); er.addWidget(eb); el.addLayout(er); tabs.addTab(export_page,"Export")
+        en=QLabel("Export the currently visible completed inventory for Access, Integrity, Usage or Hex. Export writes only to the user-chosen destination; inspecting files does not modify them."); en.setWordWrap(True); el.addWidget(en); el.addStretch(1)
+        er=QHBoxLayout(); er.addStretch(1); eb=QPushButton("Export…"); eb.clicked.connect(owner.export_active_mode); eb.setEnabled(True); er.addWidget(eb); el.addLayout(er); tabs.addTab(export_page,"Export")
 
         about=QWidget(); ab=QVBoxLayout(about); ab.setContentsMargins(24,20,24,18); ab.setSpacing(8)
         icon=QLabel(); icon.setAlignment(Qt.AlignmentFlag.AlignCenter); icon.setFixedSize(112,112); icon_path=Path(__file__).resolve().parent/"icon.png"
@@ -385,7 +420,15 @@ class PathOptionsDialog(QDialog):
         name=QLabel("<h2 style='margin:0'>Path Inspector</h2>"); name.setAlignment(Qt.AlignmentFlag.AlignCenter); ab.addWidget(name)
         ver=QLabel(f"Version {APPLET_VERSION}"); ver.setAlignment(Qt.AlignmentFlag.AlignCenter); ab.addWidget(ver)
         slogan=QLabel("<b>Expose. Explore. Explain.</b>"); slogan.setAlignment(Qt.AlignmentFlag.AlignCenter); ab.addWidget(slogan)
-        desc=QLabel("Read-only inspection of one user-selected filesystem object through Access, Integrity and Usage perspectives, with deeper recursive work only when explicitly requested."); desc.setWordWrap(True); desc.setAlignment(Qt.AlignmentFlag.AlignCenter); ab.addWidget(desc)
+        desc=QLabel(
+            "Read-only inspection of a chosen filesystem object through Access, Integrity, Usage and Hex perspectives. "
+            "The Hex tab inventories regular files within the selected path and displays selected rows through "
+            "<a href='https://github.com/brunonlinespace/beespector'>Beespector</a> technology, with F4 file metadata."
+        )
+        desc.setTextFormat(Qt.TextFormat.RichText)
+        desc.setOpenExternalLinks(True)
+        desc.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction | Qt.TextInteractionFlag.TextSelectableByMouse)
+        desc.setWordWrap(True); desc.setAlignment(Qt.AlignmentFlag.AlignCenter); ab.addWidget(desc)
         details=QLabel(
             "<b>Build:</b> Standalone LinSpectacles applet<br>"
             f"<b>Organisation ID:</b> <a href='{APPLET_ORGANIZATION_URL}'>{APPLET_ORGANIZATION_ID}</a><br>"
@@ -491,12 +534,8 @@ class PathInspectionPage(QWidget):
         self.splitter.addWidget(self.details_panel)
         self.splitter.setSizes([480, 700])
 
-        # SELinux parity: each inspection tab owns its own status surface.
-        self.status_lbl = QLabel("Ready — choose a file or folder to inspect.")
-        font = self.status_lbl.font(); font.setItalic(True)
-        self.status_lbl.setFont(font)
-        self.status_lbl.setFrameShape(QFrame.Shape.NoFrame)
-        self.status_lbl.setContentsMargins(4, 4, 4, 4)
+        # Same geometrically constrained status surface in all four tabs.
+        self.status_lbl = TabStatusLabel("Ready — choose a file or folder to inspect.")
         root.addWidget(self.status_lbl)
 
 
@@ -504,8 +543,10 @@ class PathInspectorTab(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.settings=QSettings("brunonlinespace","Path Inspector")
-        self.mode=str(self.settings.value("mode","access") or "access")
-        if self.mode not in MODES: self.mode="access"
+        self.active_tab = str(self.settings.value("mode", "access") or "access")
+        if self.active_tab not in ALL_TABS: self.active_tab = "access"
+        # Only the three inventory perspectives belong to the legacy controller.
+        self.mode = self.active_tab if self.active_tab in MODES else "access"
         self.target_path=""; self.identity: TargetIdentity|None=None
         self.snapshots={m:None for m in MODES}
         self.runtime={m:{"search":str(self.settings.value(f"{m}/search","") or ""),
@@ -527,6 +568,7 @@ class PathInspectorTab(QWidget):
         self.settings.sync()
         self._setup_ui(); self._setup_shortcuts(); self._restore_geometry(); self._activate_mode(self.mode,initial=True)
         self._render()
+        if self.active_tab == "hex": self.hex_page.activate()
 
     def _setup_ui(self):
         root = QVBoxLayout(self)
@@ -539,6 +581,10 @@ class PathInspectorTab(QWidget):
         heading.setFont(font)
         top.addWidget(heading)
         top.addStretch(1)
+        self.clear_path_btn = QPushButton("Clear Path")
+        self.clear_path_btn.setEnabled(False)
+        self.clear_path_btn.clicked.connect(self.clear_path)
+        top.addWidget(self.clear_path_btn)
         self.choose_btn = QPushButton("Choose…")
         self.choose_btn.clicked.connect(self.choose_target)
         top.addWidget(self.choose_btn)
@@ -585,8 +631,10 @@ class PathInspectorTab(QWidget):
                 self._style_page(page)
         finally:
             self._configuring = False
+        self.hex_page = PathHexPage(self)
+        self.tabs.addTab(self.hex_page, MODE_TITLES["hex"])
         self._bind_page(start_mode)
-        self.tabs.setCurrentIndex(MODES.index(start_mode))
+        self.tabs.setCurrentIndex(ALL_TABS.index(self.active_tab))
         self.tabs.currentChanged.connect(self._on_tab_changed)
 
 
@@ -608,8 +656,20 @@ class PathInspectorTab(QWidget):
         self._visible_records = page.visible_records
 
     def _on_tab_changed(self, index: int):
-        if 0 <= index < len(MODES):
-            self._activate_mode(MODES[index])
+        if self._configuring or not (0 <= index < len(ALL_TABS)):
+            return
+        next_tab = ALL_TABS[index]
+        if next_tab == self.active_tab:
+            return
+        was_hex = self.active_tab == "hex"
+        if next_tab == "hex":
+            self._save_runtime()  # Save the last inventory page before leaving it.
+            self.active_tab = "hex"
+            self.settings.setValue("mode", "hex")
+            self.hex_page.activate()
+        else:
+            self.active_tab = next_tab
+            self._activate_mode(next_tab, from_hex=was_hex)
 
     def _on_page_search(self, mode, text):
         if mode == self.mode:
@@ -633,11 +693,15 @@ class PathInspectorTab(QWidget):
 
     def _setup_shortcuts(self):
         QShortcut(QKeySequence("F3"), self, activated=self.toggle_details)
+        QShortcut(QKeySequence("F4"), self, activated=self._open_hex_metadata)
         QShortcut(QKeySequence("Ctrl+L"), self, activated=self.toggle_orientation)
         QShortcut(QKeySequence("Ctrl+/"), self, activated=self.show_options)
         QShortcut(QKeySequence("Shift+F5"), self, activated=self.refresh_active)
         QShortcut(QKeySequence("Ctrl+Tab"), self, activated=lambda: self._cycle_tab(1))
         QShortcut(QKeySequence("Ctrl+Shift+Tab"), self, activated=lambda: self._cycle_tab(-1))
+
+    def _open_hex_metadata(self):
+        if self.active_tab == "hex": self.hex_page.show_metadata()
 
     def _cycle_tab(self, step: int):
         count = self.tabs.count()
@@ -648,6 +712,7 @@ class PathInspectorTab(QWidget):
         self.set_details_orientation(self.details_orientation, persist=False)
         for page in self.pages.values():
             page.details_panel.setVisible(self.details_visible)
+        self.hex_page.details_panel.setVisible(self.details_visible)
 
     def _save_column_widths(self, *_):
         if self._configuring or self.table.columnCount() == 0:
@@ -663,18 +728,21 @@ class PathInspectorTab(QWidget):
         st["scroll"] = self.table.verticalScrollBar().value()
         self._save_column_widths()
 
-    def _activate_mode(self, mode: str, initial=False):
+    def _activate_mode(self, mode: str, initial=False, from_hex=False):
         if mode not in MODES:
             return
-        if not initial and mode == self.mode:
+        if not initial and mode == self.mode and not from_hex:
             return
-        if not initial:
+        if not initial and not from_hex:
             self._save_runtime()
+        if not initial:
+            self.active_tab = mode
         self._bind_page(mode)
-        self.settings.setValue("mode", mode)
+        if not (initial and self.active_tab == "hex"):
+            self.settings.setValue("mode", mode)
         self._configuring = True
         try:
-            if self.tabs.currentIndex() != MODES.index(mode):
+            if not (initial and self.active_tab == "hex") and self.tabs.currentIndex() != MODES.index(mode):
                 self.tabs.setCurrentIndex(MODES.index(mode))
             self.search.setText(self.runtime[mode]["search"])
             self.filter_combo.setCurrentText(self.runtime[mode]["filter"])
@@ -754,19 +822,42 @@ class PathInspectorTab(QWidget):
             try:self.set_target(dlg.choice)
             except Exception as exc: QMessageBox.warning(self,APPLET_NAME,f"Could not inspect target:\n\n{exc}")
 
+    def clear_path(self):
+        """Discard the shared target and all four completed inspection inventories."""
+        if self._worker is not None or self.hex_page._scanning:
+            return
+        self.target_path = ""
+        self.identity = None
+        self.target_label.setText("No target selected.")
+        self.follow_btn.setVisible(False)
+        self.follow_btn.setEnabled(False)
+        self.snapshots = {mode: None for mode in MODES}
+        for mode in MODES:
+            self.runtime[mode]["selected"] = None
+            self.runtime[mode]["last_operation"] = None
+            self.runtime[mode]["scroll"] = 0
+        self._render_all_pages()
+        self.hex_page.target_changed("", None)
+        for mode in MODES:
+            self.set_status("Ready — choose a file or folder to inspect.", mode=mode)
+        self.clear_path_btn.setEnabled(False)
+
     def set_target(self,path:str,inspect=False):
-        if self._worker is not None:
+        if self._worker is not None or (hasattr(self, "hex_page") and self.hex_page._scanning):
             QMessageBox.information(self, APPLET_NAME, "Stop the active inspection before changing the target.")
             return
         ident=inspect_identity(path)
         self.target_path=ident.path; self.identity=ident; self.target_label.setText(self.target_path)
+        self.clear_path_btn.setEnabled(True)
         self.follow_btn.setVisible(ident.object_type=="Symlink"); self.follow_btn.setEnabled(ident.object_type=="Symlink" and ident.target_exists is not False)
         self.snapshots={m:None for m in MODES}
         for m in MODES:
             self.runtime[m]["selected"]=None; self.runtime[m]["last_operation"]=None
         self._render_all_pages()
+        self.hex_page.target_changed(self.target_path, ident)
         for mode in MODES:
             self.set_status(f"Target selected: {self.target_path}. Choose an explicit {MODE_TITLES[mode]} operation.", mode=mode)
+        if self.active_tab == "hex": self.hex_page.activate()
         if inspect:self.refresh_active()
 
 
@@ -1075,6 +1166,21 @@ class PathInspectorTab(QWidget):
         return str(p or self.target_path)
 
     def refresh_active(self):
+        if self.active_tab == "hex":
+            if not self.target_path:
+                QMessageBox.information(self, APPLET_NAME, "Choose a file or folder first.")
+                return
+            if self._worker: return
+            try:
+                ident = inspect_identity(self.target_path)
+            except OSError as exc:
+                self.hex_page.refresh_target()
+                return
+            self.identity = ident
+            self.follow_btn.setVisible(ident.object_type == "Symlink")
+            self.follow_btn.setEnabled(ident.object_type == "Symlink" and ident.target_exists is not False)
+            self.hex_page.refresh_target(ident)
+            return
         if not self._require_target():return
         if self._worker:return
         try:self.identity=inspect_identity(self.target_path)
@@ -1101,6 +1207,7 @@ class PathInspectorTab(QWidget):
         worker.finished.connect(lambda:self._worker_finished(worker))
         self._worker_origin_mode=self.mode; self._worker_target_path=self.target_path
         self.choose_btn.setEnabled(False); self.refresh_btn.setEnabled(False)
+        self.clear_path_btn.setEnabled(False)
         self._sync_all_actions()
         self.set_status(f"Running {context.replace('-',' ')}…", mode=self._worker_origin_mode); worker.start()
 
@@ -1125,6 +1232,7 @@ class PathInspectorTab(QWidget):
         self._worker=None; self._worker_context=""
         self._worker_origin_mode=None; self._worker_target_path=None
         self.choose_btn.setEnabled(True); self.refresh_btn.setEnabled(True)
+        self.clear_path_btn.setEnabled(bool(self.target_path))
         self._sync_all_actions()
     def stop_operation(self):
         if self._worker:self._worker.request_cancel(); self.set_status("Stopping operation…", mode=self._worker_origin_mode)
@@ -1142,6 +1250,9 @@ class PathInspectorTab(QWidget):
     def _error(self,title,exc):QMessageBox.warning(self,title,str(exc)); self.set_status(f"{title}: {exc}")
 
     def export_active_mode(self):
+        if self.active_tab == "hex":
+            self.hex_page.export_inventory()
+            return
         records=list(self._visible_records)
         if not records:QMessageBox.information(self,"Export","There are no visible completed records to export.");return
         defs=COLUMNS[self.mode]; hidden=set(self.column_visibility.hidden_columns()) if hasattr(self,"column_visibility") else set(); cols=[c for c in defs if c[0] not in hidden]
@@ -1163,9 +1274,11 @@ class PathInspectorTab(QWidget):
         page = self.pages[mode or self.mode]
         page.status_lbl.setText(str(text))
     def toggle_details(self):
-        self.details_visible = not self.pages[self.mode].details_panel.isVisible()
+        current_panel = self.hex_page.details_panel if self.active_tab == "hex" else self.pages[self.mode].details_panel
+        self.details_visible = not current_panel.isVisible()
         for page in self.pages.values():
             page.details_panel.setVisible(self.details_visible)
+        self.hex_page.details_panel.setVisible(self.details_visible)
         if self.details_visible:
             self.set_details_orientation(self.details_orientation, persist=False)
         self.settings.setValue("details_visible", self.details_visible)
@@ -1180,7 +1293,7 @@ class PathInspectorTab(QWidget):
         self.details_orientation = orientation
         self._configuring = True
         try:
-            for page in self.pages.values():
+            for page in list(self.pages.values()) + [self.hex_page]:
                 details_layout = page.details_panel.layout()
                 if orientation == "vertical":
                     page.splitter.setOrientation(Qt.Orientation.Vertical)
@@ -1198,12 +1311,17 @@ class PathInspectorTab(QWidget):
             self.settings.setValue("details_orientation", orientation)
 
     def _style_page(self, page):
-        page.info.setStyleSheet("QTextEdit { " + f"background:{self._text_bg}; color:{self._text_fg}; border:1px solid #666; {metadata_font_qss(self._metadata_font)} " + "}")
-        page.highlighter.set_colors(self._key_color, self._value_color, self._heading_color)
+        # Metadata Details follows the Sources tab, independently of Hex canvas colours.
+        page.info.setStyleSheet(sources_metadata_stylesheet(self._metadata_font))
+        page.highlighter.set_colors(
+            QColor(SOURCES_METADATA_ACCENT), QColor(SOURCES_METADATA_FOREGROUND),
+            QColor(SOURCES_METADATA_ACCENT)
+        )
 
     def _update_info_style(self):
         for page in self.pages.values():
             self._style_page(page)
+        if hasattr(self, "hex_page"): self.hex_page.apply_appearance()
 
     def apply_host_settings(self, settings=None, column_visibility_callback=None):
         settings = settings or {}
@@ -1221,12 +1339,15 @@ class PathInspectorTab(QWidget):
         self._heading_color = QColor(text_fg)
         self._update_info_style()
         for page in self.pages.values():
-            page.status_lbl.setStyleSheet(
-                f"QLabel {{ background: {status_bg}; color: {status_fg}; padding: 4px; }}"
-            )
+            page.status_lbl.set_status_colors(status_bg, status_fg)
+        self.hex_page.set_status_colors(status_bg, status_fg)
 
-    def get_export_records(self):return list(self._visible_records)
+    def get_export_records(self):return list(self.hex_page.visible_records) if self.active_tab == "hex" else list(self._visible_records)
     def export_current_data(self):self.export_active_mode()
+
+    def closeEvent(self, event):
+        self.hex_page.release_source()
+        super().closeEvent(event)
 
 
 def create_applet(parent=None):return PathInspectorTab(parent)

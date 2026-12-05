@@ -16,12 +16,12 @@ except ImportError:
     def parse_version(value):
         return str(value).lower()
 
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt, QSize
 from PyQt6.QtGui import QColor, QFont, QSyntaxHighlighter, QTextCharFormat, QTextCursor
 from PyQt6.QtWidgets import (
     QAbstractItemView, QApplication, QComboBox, QFileDialog, QFrame, QHBoxLayout,
     QHeaderView, QLabel, QLineEdit, QMenu, QMessageBox, QPushButton, QSplitter,
-    QTableWidget, QTableWidgetItem, QTextEdit, QVBoxLayout, QWidget
+    QTableWidget, QTableWidgetItem, QTextEdit, QVBoxLayout, QWidget, QSizePolicy
 )
 
 STANDALONE_STYLESHEET = r"""
@@ -44,6 +44,46 @@ QScrollBar:vertical, QScrollBar:horizontal { background: #1e1e1e; border: none; 
 QScrollBar::handle:vertical, QScrollBar::handle:horizontal { background: #424242; border-radius: 5px; }
 QScrollBar::handle:vertical:hover, QScrollBar::handle:horizontal:hover { background: #686868; }
 """
+
+
+class TabStatusLabel(QLabel):
+    """One consistent, single-line status surface for every inspection tab.
+
+    QLabel's intrinsic size hint depends on its current text and styling.
+    Constrain it to the font's actual line height plus the four-pixel content
+    margins on each side, without relying on stylesheet padding or the
+    horizontal length of status text.
+    """
+
+    def __init__(self, message, parent=None):
+        super().__init__(str(message), parent)
+        font = self.font()
+        font.setItalic(True)
+        self.setFont(font)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setLineWidth(0)
+        # QLabel has its own text margin/auto-indent in addition to QWidget
+        # content margins. The default indent (-1) can create a 4 px offset.
+        # Explicitly disable both for pixel-identical text origins on all tabs.
+        self.setMargin(0)
+        self.setIndent(0)
+        self.setContentsMargins(4, 4, 4, 4)
+        self.setWordWrap(False)
+        self.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.setStyleSheet("QLabel { border: none; padding: 0px; margin: 0px; }")
+
+    def sizeHint(self):
+        return QSize(0, self.fontMetrics().height() + 8)
+
+    def minimumSizeHint(self):
+        return self.sizeHint()
+
+    def set_status_colors(self, background, foreground):
+        self.setStyleSheet(
+            f"QLabel {{ background: {background}; color: {foreground}; "
+            "border: none; padding: 0px; margin: 0px; }"
+        )
 
 
 def default_metadata_font():
@@ -76,6 +116,23 @@ def metadata_font_qss(font):
     return (
         f'font-family: "{family}"; font-size: {size:g}pt; '
         f'font-weight: {weight}; font-style: {style};'
+    )
+
+
+# Canonical Sources-tab text presentation, also used by Metadata Details.
+SOURCES_METADATA_BACKGROUND = "#151719"
+SOURCES_METADATA_FOREGROUND = "#dcdcdc"
+SOURCES_METADATA_BORDER = "#333333"
+SOURCES_METADATA_ACCENT = "#9cdcfe"
+
+
+def sources_metadata_stylesheet(font, selector="QTextEdit"):
+    """The identical read-only text palette used by Options → Sources."""
+    return (
+        f"{selector} {{ " + metadata_font_qss(font) +
+        f" background-color: {SOURCES_METADATA_BACKGROUND}; "
+        f"color: {SOURCES_METADATA_FOREGROUND}; "
+        f"border: 1px solid {SOURCES_METADATA_BORDER}; }}"
     )
 
 

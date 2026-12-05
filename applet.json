@@ -2,7 +2,7 @@
   "schema": 1,
   "id": "linspectacles-path-inspector",
   "name": "Path Inspector",
-  "version": "0.0.14",
+  "version": "0.1.6",
   "author": "brunonlinespace",
   "editor": "brunonlinespace",
   "publisher": "brunonlinespace",
@@ -13,7 +13,7 @@
   "entrypoint": "path_inspector/applet.py",
   "factory": "create_applet",
   "standalone": "standalone.py",
-  "description": "Read-only inspection of a user-selected filesystem path through independent Access, Integrity, and Usage tabs.",
+  "description": "Read-only path inspection through Access, Integrity, Usage and file-inventory-based Hex tabs.",
   "platforms": [
     "linux"
   ],

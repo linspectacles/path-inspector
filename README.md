@@ -2,9 +2,9 @@
 
 **Expose. Explore. Explain.**
 
-Path Inspector is a read-only specialist for a user-selected filesystem path, with independent Access, Integrity and Usage views and explicit recursive operations.
+Path Inspector is a read-only specialist for a user-selected filesystem path, with independent Access, Integrity, Usage and Hex views and explicit recursive operations.
 
-Current release: **0.0.14**
+Current release: **0.1.6**
 
 Repository: <https://github.com/linspectacles/path-inspector>
 
@@ -24,7 +24,7 @@ Path Inspector starts from a path the user deliberately chooses. It does not cra
 
 Path Inspector brings together several ideas that were inspired in part by **Microsoft Sysinternals**: **AccessChk / AccessEnum** informed the Access side, **Sigcheck** together with **FindLinks, Streams and Strings** informed the Integrity side, and **DU** informed the Usage side. They are implemented as Linux-native, path-scoped inspection rather than as one-for-one clones.
 
-Access, Integrity and Usage are independent tabs with independent snapshots. Changing the target invalidates all three; switching tabs does not silently start an inspection.
+Access, Integrity and Usage are independent inventory tabs with independent snapshots. Hex is a fourth, dedicated inventory tab for regular files within the selected file/folder target. Its **Inspect Hex** action acquires the file inventory explicitly, and selecting an inventory row opens its read-only hexadecimal content. Changing the target invalidates all four inventories and any open Hex source.
 
 ## Highlights
 
@@ -36,6 +36,7 @@ Access, Integrity and Usage are independent tabs with independent snapshots. Cha
 - Bounded strings extraction as an explicit integrity-side inspection tool.
 - Explicit recursive content verification with progress/cancellation support.
 - **Usage** — apparent vs allocated bytes and immediate-child rows with recursive totals.
+- **Hex** — explicit regular-file inventory from a chosen file or folder, Beespector-derived virtualised byte reader, file signature detection and bounded embedded metadata through **Metadata... (F4)**.
 - Usage accounting deduplicates hard-linked files and reports inaccessible/vanished entries.
 - No treemap, cleanup action, Trash integration, global package-integrity inventory or SELinux policy evaluation.
 
@@ -55,13 +56,23 @@ A hash is evidence about the current file; it is not automatically presented as 
 
 Usage compares apparent and allocated size. For a selected directory, an explicit scan presents immediate children while calculating recursive totals beneath each child. Hard-linked file content is deduplicated, and scan completeness counters distinguish inaccessible or vanished entries.
 
+## Hex
+
+The shared **Choose…** action still accepts files or folders, just as for the other tabs. Hex has **no second file/folder chooser**. Its actions are **Inspect Hex** and **Metadata... (F4)**. **Inspect Hex** inventories a selected regular file as one row. For a directory, the same button asks **Include subdirectories?** (Yes / No / Cancel; default No), then inventories either immediate regular files or regular files recursively, bounded to 50,000 files and 10,000 directory visits, without following symlinks or crossing devices. Cancelling preserves the existing inventory. Directory scanning reads file metadata, not file contents.
+
+The Hex tab has its own sortable inventory with File, Extension, Size, Modified and Path columns (Permissions and Inode optional), Search and Size filters. **Selecting an inventory row displays its bytes immediately**, read-only and lazily, in the adjoining **Hex Content** panel. File source identity is checked against the inventory snapshot; if a file changes, its stale bytes are invalidated until a new explicit inspection. Selecting a file target produces a single inventory row. Symbolic link targets are not followed; Path's existing **Follow Target** action can be used explicitly.
+
+**Metadata... (F4)** opens the selected inventory file's own FILE, SOURCE, IDENTIFICATION and EMBEDDED METADATA dialog with the Options → Sources text styling. No Hex metadata is added to the other tabs or Path Inspector's high-level target surface. Identification and bounded format parsing are performed on demand from the already-open verified source. Supported embedded formats include PNG, JPEG, GIF, ELF, PE, SQLite, RIFF/WAV, PDF and ZIP-family containers. ZIP central-directory inspection remains bounded; archives are not extracted. A signature indicates a likely format, not integrity or authenticity.
+
+**Options... → Appearance** keeps Hex-specific 8/16/32-byte row widths, LinSpectacles Metadata/Character Classes/Detected Strings colours, and Offset and ASCII controls. `Shift+F5` repeats the last explicit Hex inventory scope, and inventory export uses the existing Export tab. No Hex-specific target chooser is introduced.
+
 ## Recursive safety
 
 Recursive operations are always explicit, never follow symbolic links and stay on the selected starting device. Path Inspector does not silently cross into another mounted filesystem.
 
 ## Interface and export
 
-The target selector is shared across tabs. Each tab keeps its own inventory, search, type filter, sorting, column visibility, selection and Metadata Details. Options provides Appearance, Behaviour, Sources, Export and About.
+The target selector is shared across tabs. **Clear Path**, immediately to the left of **Choose…**, clears the selected target and all four inventories, including any open Hex byte source. All four tabs retain their own filters, sorting, column visibility, selection and page-local status. Access, Integrity and Usage keep their Metadata Details; Hex places its reader alongside its file inventory and opens file metadata only through F4. All Metadata Details panes and the Hex Metadata dialog follow the Options → Sources text styling. Options continues to provide Appearance, Behaviour, Sources, Export and About.
 
 ## Read-only guarantees
 
@@ -71,8 +82,9 @@ Path Inspector does not modify the inspected target, ACLs, modes, labels, capabi
 
 | Command | Shortcut |
 | --- | --- |
-| Show / hide Metadata Details | `F3` |
-| Toggle Horizontal / Vertical details layout | `Ctrl+L` |
+| Show / hide Metadata Details / Hex Content | `F3` |
+| Open Hex Metadata dialog (Hex tab only) | `F4` |
+| Toggle Horizontal / Vertical inventory-details layout | `Ctrl+L` |
 | Refresh active inventory / snapshot | `Shift+F5` |
 | Options | `Ctrl+/` |
 
@@ -123,6 +135,15 @@ linspectacles_path_inspector/
 └── path_inspector/
     ├── __init__.py
     ├── applet.py
+    ├── hex_page.py
+    ├── hex/
+    │   ├── __init__.py
+    │   ├── byte_source.py
+    │   ├── hex_view.py
+    │   ├── color_engine.py
+    │   ├── formatting.py
+    │   ├── metadata.py
+    │   └── signatures.py
     ├── _support.py
     ├── icon.png
     ├── path_data.py
@@ -140,7 +161,7 @@ The applet does not use configuration persistence as a path to modify the inspec
 
 ## Scope
 
-Path Inspector owns deliberate path-scoped Access, Integrity and Usage evidence. It is not a whole-disk analyser, cleanup utility, global software-integrity scanner or SELinux policy engine.
+Path Inspector owns deliberate path-scoped Access, Integrity, Usage and regular-file Hex evidence. It is not a whole-disk analyser, cleanup utility, global software-integrity scanner or SELinux policy engine.
 
 ## License
 
