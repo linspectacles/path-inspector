@@ -16,9 +16,13 @@ import stat as statmod
 import struct
 import subprocess
 from dataclasses import dataclass, field
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Iterable, Iterator, Optional
+
+from .hex.byte_source import ByteSource, SourceChangedError, SOURCE_CHANGED_MESSAGE
+from .elf_core import ELF_TYPE, ELF_MACHINE, parse_elf_header
 
 CAP_NAMES = {
     0: "cap_chown", 1: "cap_dac_override", 2: "cap_dac_read_search", 3: "cap_fowner",
@@ -481,80 +485,185 @@ class ElfInfo:
     build_id: str = ""
 
 
-ELF_TYPE = {0: "None", 1: "Relocatable", 2: "Executable", 3: "Shared Object", 4: "Core"}
-ELF_MACHINE = {
-    0: "None", 3: "x86", 8: "MIPS", 20: "PowerPC", 21: "PowerPC64", 40: "ARM",
-    62: "x86-64", 183: "AArch64", 243: "RISC-V", 258: "LoongArch",
-}
+def _integrity_stat_key(st: os.stat_result) -> tuple[int, int, int, int, int, int]:
+    """Identity and observed content/metadata change indicators for one object."""
+    return (st.st_dev, st.st_ino, st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
 
-def parse_elf(path: str) -> ElfInfo:
+class VerifiedIntegritySource:
+    """One defensively opened read-only file for all Integrity byte operations.
+
+    ByteSource guards the descriptor and pathname before/after every read. The
+    Integrity wrapper additionally checks ctime and the identity observed at
+    enumeration, so replacement or in-place metadata changes invalidate the
+    whole operation, including package-backed comparisons.
+    """
+
+    def __init__(self, path: str, initial_stat: os.stat_result | None = None):
+        self.path = os.path.abspath(os.fspath(path))
+        st = initial_stat if initial_stat is not None else os.lstat(self.path)
+        if not statmod.S_ISREG(st.st_mode):
+            raise ValueError("Integrity byte inspection requires a regular file")
+        self._initial = _integrity_stat_key(st)
+        try:
+            self.source = ByteSource(self.path)
+        except (OSError, ValueError) as exc:
+            # If an enumerated regular path became another object (including
+            # a symlink/FIFO), report source change rather than aborting the
+            # whole recursive inspection with an unclassified ValueError.
+            try:
+                current = os.stat(self.path, follow_symlinks=False)
+            except OSError:
+                current = None
+            if current is None and isinstance(exc, (FileNotFoundError, PermissionError)):
+                raise  # Preserve vanished/inaccessible recursive scan accounting.
+            if current is None or _integrity_stat_key(current) != self._initial:
+                raise SourceChangedError(SOURCE_CHANGED_MESSAGE) from exc
+            raise
+        try:
+            self.verify()
+        except BaseException:
+            self.source.close()
+            raise
+
+    def __enter__(self) -> "VerifiedIntegritySource":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.source.close()
+
+    def verify(self, cancel: Optional[Callable[[], bool]] = None) -> None:
+        if cancel is not None and cancel():
+            raise InterruptedError("Cancelled")
+        self.source.verify_unchanged()
+        try:
+            fd_st = os.fstat(self.source.fileno())
+            path_st = os.stat(self.path, follow_symlinks=False)
+        except OSError as exc:
+            raise SourceChangedError(SOURCE_CHANGED_MESSAGE) from exc
+        if (_integrity_stat_key(fd_st) != self._initial
+                or _integrity_stat_key(path_st) != self._initial
+                or not statmod.S_ISREG(path_st.st_mode)):
+            raise SourceChangedError(SOURCE_CHANGED_MESSAGE)
+        if cancel is not None and cancel():
+            raise InterruptedError("Cancelled")
+
+    def read_at(self, offset: int, length: int) -> bytes:
+        self.verify()
+        data = self.source.read(offset, length)
+        self.verify()
+        return data
+
+    def digest(self, algorithm: str, cancel: Optional[Callable[[], bool]] = None) -> str:
+        h = hashlib.new(algorithm)
+        pos = 0
+        self.verify(cancel)
+        while pos < self.source.size:
+            self.verify(cancel)
+            data = self.read_at(pos, min(1024 * 1024, self.source.size - pos))
+            if not data:
+                raise OSError("Incomplete file read during hashing")
+            h.update(data)
+            pos += len(data)
+        self.verify(cancel)
+        if pos != self.source.size:
+            raise OSError("Incomplete file read during hashing")
+        return h.hexdigest()
+
+
+class _VerifiedSeekReader:
+    """Seek/read adapter preserving the existing ELF parser's byte semantics."""
+    def __init__(self, source: VerifiedIntegritySource):
+        self.source = source
+        self.position = 0
+
+    def read(self, length: int) -> bytes:
+        result = self.source.read_at(self.position, length)
+        self.position += len(result)
+        return result
+
+    def seek(self, offset: int) -> None:
+        self.position = offset
+
+
+def parse_elf(path: str, *, source: VerifiedIntegritySource | None = None) -> ElfInfo:
+    # Integrity keeps its verified-source contract and GNU Build ID parser;
+    # the shared pure parser is the authority for header interpretations.
     try:
-        with open(path, "rb", buffering=0) as f:
-            ident = f.read(64)
-            if len(ident) < 20 or ident[:4] != b"\x7fELF":
+        with nullcontext(_VerifiedSeekReader(source)) if source is not None else open(path, "rb", buffering=0) as f:
+            file_size = source.source.size if source is not None else os.fstat(f.fileno()).st_size
+            header_bytes = f.read(64)
+            header = parse_elf_header(header_bytes, file_size=file_size)
+            if header.status == "needs_section_zero":
+                f.seek(header.section_zero_offset)
+                entry_zero = f.read(header.section_zero_entry_size)
+                header = parse_elf_header(header_bytes, file_size=file_size,
+                                          section_zero=entry_zero)
+            if header.status == "not_elf":
                 return ElfInfo()
-            cls = ident[4]
-            data = ident[5]
-            endian_prefix = "<" if data == 1 else ">" if data == 2 else ""
-            if not endian_prefix or cls not in (1, 2):
-                return ElfInfo(True, "ELF", "Unknown", "Unknown", "Unknown", "")
-            etype, machine = struct.unpack_from(endian_prefix + "HH", ident, 16)
-            if cls == 1:
-                if len(ident) < 52: ident += f.read(52-len(ident))
-                phoff = struct.unpack_from(endian_prefix + "I", ident, 28)[0]
-                phentsize = struct.unpack_from(endian_prefix + "H", ident, 42)[0]
-                phnum = struct.unpack_from(endian_prefix + "H", ident, 44)[0]
-            else:
-                if len(ident) < 64: ident += f.read(64-len(ident))
-                phoff = struct.unpack_from(endian_prefix + "Q", ident, 32)[0]
-                phentsize = struct.unpack_from(endian_prefix + "H", ident, 54)[0]
-                phnum = struct.unpack_from(endian_prefix + "H", ident, 56)[0]
+            if header.status == "invalid":
+                return ElfInfo(True, f"Invalid ELF: {header.reason}")
+
+            cls = header.elf_class
+            prefix = header.endian_prefix
+            phoff = header.program_header_offset
+            phentsize = header.program_header_entry_size
+            phnum = header.program_header_count
             build_id = ""
-            if phoff and phentsize and phnum and phnum < 4096:
+            # Keep the established 4096-entry / 16 MiB note bounds, but read
+            # only the minimum entry bytes needed for GNU note discovery.
+            if phoff and phnum and phnum < 4096:
+                entry_length = 32 if cls == 1 else 56
                 for i in range(phnum):
                     f.seek(phoff + i * phentsize)
-                    ph = f.read(phentsize)
-                    try:
-                        if cls == 1 and len(ph) >= 32:
-                            p_type, p_offset, _v, _p, p_filesz, _m, _fl, _a = struct.unpack_from(endian_prefix + "IIIIIIII", ph, 0)
-                        elif cls == 2 and len(ph) >= 56:
-                            p_type, _flags, p_offset, _v, _p, p_filesz, _m, _a = struct.unpack_from(endian_prefix + "IIQQQQQQ", ph, 0)
-                        else:
-                            continue
-                    except struct.error:
-                        continue
-                    if p_type != 4 or p_filesz <= 0 or p_filesz > 16 * 1024 * 1024:
+                    ph = f.read(entry_length)
+                    if len(ph) != entry_length:
+                        break
+                    if cls == 1:
+                        p_type, p_offset, _v, _p, p_filesz, _m, _fl, _a = struct.unpack_from(prefix + "IIIIIIII", ph, 0)
+                    else:
+                        p_type, _flags, p_offset, _v, _p, p_filesz, _m, _a = struct.unpack_from(prefix + "IIQQQQQQ", ph, 0)
+                    if (p_type != 4 or p_filesz <= 0 or p_filesz > 16 * 1024 * 1024
+                            or p_offset + p_filesz > file_size):
                         continue
                     f.seek(p_offset)
                     notes = f.read(p_filesz)
+                    if len(notes) != p_filesz:
+                        continue
                     off = 0
                     while off + 12 <= len(notes):
-                        namesz, descsz, ntype = struct.unpack_from(endian_prefix + "III", notes, off)
-                        off += 12
-                        name = notes[off:off+namesz].rstrip(b"\0")
-                        off += (namesz + 3) & ~3
-                        desc = notes[off:off+descsz]
-                        off += (descsz + 3) & ~3
+                        namesz, descsz, ntype = struct.unpack_from(prefix + "III", notes, off)
+                        name_start = off + 12
+                        name_end = name_start + namesz
+                        desc_start = name_start + ((namesz + 3) & ~3)
+                        desc_end = desc_start + descsz
+                        next_note = desc_start + ((descsz + 3) & ~3)
+                        if (name_end > len(notes) or desc_end > len(notes)
+                                or next_note > len(notes)):
+                            break  # Malformed note cannot supply a valid Build ID.
+                        name = notes[name_start:name_end].rstrip(b"\0")
+                        desc = notes[desc_start:desc_end]
                         if name == b"GNU" and ntype == 3:
                             build_id = desc.hex()
                             break
-                    if build_id: break
-            return ElfInfo(True, ELF_TYPE.get(etype, f"ELF type {etype}"), ELF_MACHINE.get(machine, f"Machine {machine}"), "ELF32" if cls == 1 else "ELF64", "Little endian" if data == 1 else "Big endian", build_id)
+                        off = next_note
+                    if build_id:
+                        break
+            return ElfInfo(True, header.object_type, header.architecture,
+                           "ELF32" if cls == 1 else "ELF64", header.byte_order, build_id)
     except OSError:
+        if source is not None:
+            raise  # Failed verified reads must never be reported as "Not ELF".
         return ElfInfo()
 
 
-def hash_file(path: str, algorithm: str = "sha256", cancel: Optional[Callable[[], bool]] = None) -> str:
-    h = hashlib.new(algorithm)
-    with open(path, "rb") as f:
-        while True:
-            if cancel and cancel():
-                raise InterruptedError("Cancelled")
-            chunk = f.read(1024 * 1024)
-            if not chunk: break
-            h.update(chunk)
-    return h.hexdigest()
+def hash_file(path: str, algorithm: str = "sha256", cancel: Optional[Callable[[], bool]] = None,
+              *, source: VerifiedIntegritySource | None = None) -> str:
+    """Hash the same verified source used by ELF and package inspection."""
+    if source is not None:
+        return source.digest(algorithm, cancel)
+    with VerifiedIntegritySource(path) as opened:
+        return opened.digest(algorithm, cancel)
 
 
 @dataclass(frozen=True)
@@ -572,7 +681,9 @@ def _run_ro(args: list[str], timeout: int = 15) -> subprocess.CompletedProcess[s
                           text=True, timeout=timeout, check=False)
 
 
-def _rpm_package(path: str) -> PackageVerification:
+def _rpm_package(path: str, *, source: VerifiedIntegritySource | None = None,
+                 cancel: Optional[Callable[[], bool]] = None) -> PackageVerification:
+    if source is not None: source.verify(cancel)
     rpm = shutil.which("rpm")
     if not rpm: return PackageVerification(provider="rpm unavailable")
     query_path = path
@@ -600,13 +711,18 @@ def _rpm_package(path: str) -> PackageVerification:
             if os.path.normpath(fn) in {os.path.normpath(path), os.path.normpath(query_path)}:
                 expected = dg.strip(); break
     verification = "No stored file digest"
-    if expected and algo and statmod.S_ISREG(os.lstat(path).st_mode):
-        try: verification = "Matches" if hash_file(path, algo) == expected.lower() else "Modified"
-        except OSError as exc: verification = f"Read error ({exc})"
+    if expected and algo and (source is not None or statmod.S_ISREG(os.lstat(path).st_mode)):
+        try: verification = "Matches" if hash_file(path, algo, cancel, source=source) == expected.lower() else "Modified"
+        except OSError as exc:
+            if source is not None: raise
+            verification = f"Read error ({exc})"
+    if source is not None: source.verify(cancel)
     return PackageVerification(pkg, version, "rpm database", verification, expected, algo)
 
 
-def _dpkg_package(path: str) -> PackageVerification:
+def _dpkg_package(path: str, *, source: VerifiedIntegritySource | None = None,
+                  cancel: Optional[Callable[[], bool]] = None) -> PackageVerification:
+    if source is not None: source.verify(cancel)
     dpkg = shutil.which("dpkg-query")
     if not dpkg: return PackageVerification(provider="dpkg unavailable")
     query_path = path
@@ -643,20 +759,31 @@ def _dpkg_package(path: str) -> PackageVerification:
                 if len(fields) >= 2 and os.path.normpath(fields[0]) in {os.path.normpath(path), os.path.normpath(query_path)}:
                     expected = fields[1]; break
     verification = "No stored file digest"
-    if expected and statmod.S_ISREG(os.lstat(path).st_mode):
-        try: verification = "Matches" if hash_file(path, "md5") == expected.lower() else "Modified"
-        except OSError as exc: verification = f"Read error ({exc})"
+    if expected and (source is not None or statmod.S_ISREG(os.lstat(path).st_mode)):
+        try: verification = "Matches" if hash_file(path, "md5", cancel, source=source) == expected.lower() else "Modified"
+        except OSError as exc:
+            if source is not None: raise
+            verification = f"Read error ({exc})"
+    if source is not None: source.verify(cancel)
     return PackageVerification(pkg, version, "dpkg database", verification, expected, "md5" if expected else "")
 
 
-def package_verification(path: str) -> PackageVerification:
-    # Prefer the native package family if its database/tool exists. Neither operation modifies package state.
+def package_verification(path: str, *, source: VerifiedIntegritySource | None = None,
+                         cancel: Optional[Callable[[], bool]] = None) -> PackageVerification:
+    # Native package providers remain authoritative; file digests share one
+    # verified descriptor instead of independently reopening the pathname.
+    if source is not None: source.verify(cancel)
     if shutil.which("rpm"):
-        result = _rpm_package(path)
-        if result.owner != "Not package-owned": return result
+        result = _rpm_package(path, source=source, cancel=cancel)
+        if result.owner != "Not package-owned":
+            if source is not None: source.verify(cancel)
+            return result
     if shutil.which("dpkg-query"):
-        return _dpkg_package(path)
-    return PackageVerification(provider="No supported package provider")
+        result = _dpkg_package(path, source=source, cancel=cancel)
+    else:
+        result = PackageVerification(provider="No supported package provider")
+    if source is not None: source.verify(cancel)
+    return result
 
 
 @dataclass(frozen=True)
@@ -686,16 +813,36 @@ def inspect_integrity(path: str, do_hash: bool = True, do_package: bool = True,
                       cancel: Optional[Callable[[], bool]] = None) -> IntegrityRecord:
     p = os.path.abspath(path)
     st = os.lstat(p)
+    initial_identity = _integrity_stat_key(st)
     regular = statmod.S_ISREG(st.st_mode)
     digest = ""
-    if regular and do_hash:
-        digest = hash_file(p, "sha256", cancel)
-    elf = parse_elf(p) if regular else ElfInfo()
-    pkg = package_verification(p) if regular and do_package else PackageVerification(verification="Not requested", provider="Not requested")
-    _ss, selinux = read_selinux_context(p)
-    _cs, caps = read_capabilities(p)
-    try: xcount = len(os.listxattr(p, follow_symlinks=False))
-    except OSError: xcount = 0
+    if regular:
+        with VerifiedIntegritySource(p, initial_stat=st) as source:
+            if do_hash:
+                digest = hash_file(p, "sha256", cancel, source=source)
+            elf = parse_elf(p, source=source)
+            pkg = (package_verification(p, source=source, cancel=cancel) if do_package
+                   else PackageVerification(verification="Not requested", provider="Not requested"))
+            _ss, selinux = read_selinux_context(p)
+            _cs, caps = read_capabilities(p)
+            try: xcount = len(os.listxattr(p, follow_symlinks=False))
+            except OSError: xcount = 0
+            source.verify(cancel)
+    else:
+        if cancel and cancel(): raise InterruptedError("Cancelled")
+        elf = ElfInfo()
+        pkg = PackageVerification(verification="Not requested", provider="Not requested")
+        _ss, selinux = read_selinux_context(p)
+        _cs, caps = read_capabilities(p)
+        try: xcount = len(os.listxattr(p, follow_symlinks=False))
+        except OSError: xcount = 0
+    try:
+        final_identity = _integrity_stat_key(os.lstat(p))
+    except OSError as exc:
+        raise SourceChangedError(SOURCE_CHANGED_MESSAGE) from exc
+    if final_identity != initial_identity:
+        raise SourceChangedError(SOURCE_CHANGED_MESSAGE)
+    if cancel and cancel(): raise InterruptedError("Cancelled")
     return IntegrityRecord(
         p, os.path.basename(p.rstrip(os.sep)) or p, object_type(st.st_mode), digest,
         elf.elf_type, elf.architecture, elf.build_id, pkg.owner, pkg.version,
@@ -719,6 +866,8 @@ def scan_integrity(root: str, do_hash: bool = True, do_package: bool = False,
             counts["verified"] += 1
         except InterruptedError:
             break
+        except SourceChangedError:
+            counts["errors"] += 1
         except FileNotFoundError:
             counts["vanished"] += 1
         except PermissionError:
@@ -731,56 +880,155 @@ def scan_integrity(root: str, do_hash: bool = True, do_package: bool = False,
 
 
 def read_xattrs(path: str) -> list[tuple[str, str, str]]:
-    out: list[tuple[str, str, str]] = []
-    try: names = sorted(os.listxattr(path, follow_symlinks=False))
-    except OSError as exc: return [("<error>", "", str(exc))]
-    for name in names:
+    """Read one object's xattrs; never mix attributes from replaced paths.
+
+    A regular file is inspected via a descriptor when ordinary read access
+    permits it. Other objects (notably symlinks) and unreadable regular files
+    use the existing non-following pathname API with identity checks around
+    every operation. Inaccessible attributes remain explicit errors.
+    """
+    path = os.path.abspath(os.fspath(path))
+    try:
+        initial = _integrity_stat_key(os.lstat(path))
+    except OSError as exc:
+        return [("<error>", "", str(exc))]
+
+    def check_path() -> None:
         try:
-            data = os.getxattr(path, name, follow_symlinks=False)
-            try:
-                text = data.rstrip(b"\0").decode("utf-8")
-                if any(ord(ch) < 32 and ch not in "\t\n\r" for ch in text): raise UnicodeError
-                rendered = text
-            except Exception:
-                rendered = data.hex()
-            out.append((name, str(len(data)), rendered))
+            current = os.lstat(path)
         except OSError as exc:
-            out.append((name, "", f"Read error: {exc}"))
-    return out
+            raise SourceChangedError(SOURCE_CHANGED_MESSAGE) from exc
+        if _integrity_stat_key(current) != initial:
+            raise SourceChangedError(SOURCE_CHANGED_MESSAGE)
+
+    def render_value(data: bytes) -> str:
+        # NUL is data, including at the end of a UTF-8-looking value.
+        # Never remove it just to force a text representation.
+        if b"\0" not in data:
+            try:
+                value = data.decode("utf-8")
+                if all(ord(ch) >= 32 or ch in "\t\n\r" for ch in value):
+                    return value
+            except UnicodeDecodeError:
+                pass
+        return data.hex()
+
+    def collect(target: str | int, verify: Callable[[], None]) -> list[tuple[str, str, str]]:
+        verify()
+        if isinstance(target, int):
+            names = sorted(os.listxattr(target))
+        else:
+            names = sorted(os.listxattr(target, follow_symlinks=False))
+        verify()
+        entries: list[tuple[str, str, str]] = []
+        for name in names:
+            verify()
+            try:
+                data = (os.getxattr(target, name) if isinstance(target, int)
+                        else os.getxattr(target, name, follow_symlinks=False))
+            except OSError as exc:
+                verify()
+                entries.append((name, "", f"Read error: {exc}"))
+            else:
+                verify()
+                entries.append((name, str(len(data)), render_value(data)))
+        verify()
+        return entries
+
+    fd: int | None = None
+    try:
+        if statmod.S_ISREG(initial[2]):
+            flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+            try:
+                fd = os.open(path, flags)
+            except PermissionError:
+                # Path-based xattr access may work even without read access.
+                check_path()
+            except OSError:
+                check_path()
+                raise
+            if fd is not None:
+                def check_descriptor() -> None:
+                    check_path()
+                    if _integrity_stat_key(os.fstat(fd)) != initial:
+                        raise SourceChangedError(SOURCE_CHANGED_MESSAGE)
+                check_descriptor()
+                try:
+                    return collect(fd, check_descriptor)
+                except (TypeError, ValueError, NotImplementedError):
+                    # Some Python/filesystem combinations lack fd xattr support.
+                    check_descriptor()
+                except OSError as exc:
+                    if exc.errno not in (9, 38, 95, 45):
+                        raise
+                    check_descriptor()
+                finally:
+                    os.close(fd)
+                    fd = None
+        return collect(path, check_path)
+    except (OSError, ValueError, SourceChangedError) as exc:
+        # Never publish partial results after a source identity failure.
+        return [("<error>", "", str(exc))]
+    finally:
+        if fd is not None:
+            os.close(fd)
 
 
 def extract_strings(path: str, min_length: int = 4, max_bytes: int = 64 * 1024 * 1024,
                     max_strings: int = 5000, cancel: Optional[Callable[[], bool]] = None,
                     progress: Optional[Callable[[int, str], None]] = None) -> tuple[list[tuple[int, str]], bool]:
+    """Bounded ASCII previews from the verified file (no unbounded runs).
+
+    Each result retains the original offset; ordinary <=512-byte strings
+    retain their original display text. Strings crossing the scan limit are
+    labelled as partial observations rather than given an invented length.
+    """
+    preview_limit = 512
     result: list[tuple[int, str]] = []
-    truncated = False
-    offset = 0
-    start = None
-    buf = bytearray()
-    with open(path, "rb") as f:
-        remaining = max_bytes
-        while remaining > 0:
-            if cancel and cancel(): raise InterruptedError("Cancelled")
-            chunk = f.read(min(1024 * 1024, remaining))
-            if not chunk: break
-            for b in chunk:
-                printable = 32 <= b <= 126 or b == 9
-                if printable:
-                    if start is None: start = offset
-                    buf.append(b)
-                else:
-                    if start is not None and len(buf) >= min_length:
-                        result.append((start, buf.decode("ascii", "replace")))
-                        if len(result) >= max_strings:
-                            return result, True
-                    start = None; buf.clear()
-                offset += 1
-            remaining -= len(chunk)
-            if progress: progress(offset, path)
-        if start is not None and len(buf) >= min_length and len(result) < max_strings:
-            result.append((start, buf.decode("ascii", "replace")))
-        if f.read(1): truncated = True
-    return result, truncated
+    pos = 0
+    start: int | None = None
+    observed_length = 0
+    preview = bytearray()
+
+    def finish(*, partial: bool = False) -> bool:
+        nonlocal start, observed_length
+        if start is not None and observed_length >= min_length:
+            text = preview.decode("ascii")
+            if partial:
+                text += f"… [partial preview; at least {observed_length} bytes observed; scan limit reached]"
+            elif observed_length > preview_limit:
+                text += f"… [preview; {observed_length} bytes observed]"
+            result.append((start, text))
+        start = None
+        observed_length = 0
+        preview.clear()
+        return len(result) >= max_strings
+
+    with VerifiedIntegritySource(path) as source:
+        stop_at = min(max(0, int(max_bytes)), source.source.size)
+        while pos < stop_at:
+            source.verify(cancel)
+            data = source.read_at(pos, min(1024 * 1024, stop_at - pos))
+            if not data:
+                raise OSError("Incomplete file read during Strings inspection")
+            for b in data:
+                if 32 <= b <= 126 or b == 9:
+                    if start is None:
+                        start = pos
+                    observed_length += 1
+                    if len(preview) < preview_limit:
+                        preview.append(b)
+                elif start is not None:
+                    if finish():
+                        source.verify(cancel)
+                        return result, True
+                pos += 1
+            if progress:
+                progress(pos, path)
+        if start is not None:
+            finish(partial=pos < source.source.size)
+        source.verify(cancel)
+        return result, (pos < source.source.size or len(result) >= max_strings)
 
 
 def find_hard_links(target_path: str, scope_root: str,

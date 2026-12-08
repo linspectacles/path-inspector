@@ -41,7 +41,7 @@ from .path_data import (
 
 APPLET_ID = "linspectacles-path-inspector"
 APPLET_NAME = "Path Inspector"
-APPLET_VERSION = "0.1.7"
+APPLET_VERSION = "0.2.8"
 APPLET_AUTHOR = "brunonlinespace"
 APPLET_EDITOR = "brunonlinespace"
 APPLET_PUBLISHER = "brunonlinespace"
@@ -113,6 +113,20 @@ NUMERIC_FIELDS = {
     "files", "directories", "symlinks", "other", "inaccessible", "vanished",
     "hard_link_duplicates",
 }
+
+
+def _integrity_target_signature(path: str, recursive: bool) -> tuple[int, ...]:
+    """Capture target identity at operation start, not only its pathname.
+
+    A recursive root may gain/remove entries during scanning; such directory
+    timestamp changes do not mean its inode was replaced. Per-file snapshots
+    in scan_integrity handle modified entries separately.
+    """
+    st = os.lstat(path)
+    common = (st.st_dev, st.st_ino, statmod.S_IFMT(st.st_mode))
+    if recursive:
+        return common
+    return common + (st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
 
 class OperationThread(QThread):
@@ -563,6 +577,8 @@ class PathInspectorTab(QWidget):
         self._metadata_font=QFont("Monospace"); self._text_bg="#1e1e1e"; self._text_fg="#dcdcdc"; self._key_color=QColor("#4ec9b0"); self._value_color=QColor("#ce9178"); self._heading_color=QColor("#dcdcdc")
         self._visible_records=[]; self._column_callback=None; self._configuring=False; self._worker:OperationThread|None=None; self._worker_context=""
         self._worker_origin_mode=None; self._worker_target_path=None
+        self._worker_target_signature=None
+        self._worker_selected_source=None; self._worker_selected_signature=None
         # Target selection is session-only; discard any value saved by older releases.
         self.settings.remove("last_target")
         self.settings.sync()
@@ -1138,6 +1154,7 @@ class PathInspectorTab(QWidget):
             lambda cancel,progress: extract_strings(path,min_len,max_mib*1024*1024,5000,cancel,progress),
             lambda result:self._finish_strings(path,min_len,result),
             publish_snapshot=False,
+            selected_source_path=path,
         )
 
     def _finish_strings(self,path,min_len,result):
@@ -1197,9 +1214,27 @@ class PathInspectorTab(QWidget):
             if op=="recursive":self.scan_usage_action()
             else:self.inspect_usage_basic()
 
-    def _start_worker(self,context,operation,on_result,publish_snapshot=True):
+    def _start_worker(self,context,operation,on_result,publish_snapshot=True,*,selected_source_path=None):
         if self._worker:return
+        source_signature = None
+        if context in ("integrity-verify", "integrity-recursive"):
+            try:
+                source_signature = _integrity_target_signature(
+                    self.target_path, recursive=context == "integrity-recursive")
+            except OSError as exc:
+                self._error("Integrity inspection failed", exc)
+                return
+        selected_signature = None
+        if selected_source_path is not None:
+            try:
+                selected_signature = _integrity_target_signature(selected_source_path, recursive=False)
+            except OSError as exc:
+                self._error("Strings extraction failed", exc)
+                return
         self._worker_context=context; worker=OperationThread(operation,self); self._worker=worker
+        self._worker_target_signature = source_signature
+        self._worker_selected_source = selected_source_path
+        self._worker_selected_signature = selected_signature
         worker.progress.connect(self._worker_progress)
         worker.resultReady.connect(lambda result:self._worker_result(worker,result,on_result))
         worker.failed.connect(lambda text:self._worker_failed(worker,text))
@@ -1219,6 +1254,28 @@ class PathInspectorTab(QWidget):
         if self.target_path != self._worker_target_path:
             self.set_status("Discarded a result belonging to a previous target.", mode=self._worker_origin_mode)
             return
+        if self._worker_target_signature is not None:
+            try:
+                current_signature = _integrity_target_signature(
+                    self.target_path, recursive=self._worker_context == "integrity-recursive")
+            except OSError:
+                current_signature = None
+            if current_signature != self._worker_target_signature:
+                self.set_status("Discarded Integrity result: selected target changed during inspection.", mode=self._worker_origin_mode)
+                return
+        if self._worker_selected_source is not None:
+            try:
+                current_signature = _integrity_target_signature(
+                    self._worker_selected_source, recursive=False)
+            except OSError:
+                current_signature = None
+            if current_signature != self._worker_selected_signature:
+                self.set_status("Discarded Strings result: selected file changed during inspection.", mode=self._worker_origin_mode)
+                return
+            # A different inventory selection must not receive the old row's result.
+            if self._selected_path_or_target() != self._worker_selected_source:
+                self.set_status("Discarded Strings result: inventory selection changed during inspection.", mode=self._worker_origin_mode)
+                return
         on_result(result)
     def _worker_failed(self,worker,text):
         if worker is not self._worker:return
@@ -1231,6 +1288,8 @@ class PathInspectorTab(QWidget):
             return
         self._worker=None; self._worker_context=""
         self._worker_origin_mode=None; self._worker_target_path=None
+        self._worker_target_signature=None
+        self._worker_selected_source=None; self._worker_selected_signature=None
         self.choose_btn.setEnabled(True); self.refresh_btn.setEnabled(True)
         self.clear_path_btn.setEnabled(bool(self.target_path))
         self._sync_all_actions()

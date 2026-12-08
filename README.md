@@ -4,7 +4,7 @@
 
 Path Inspector is a read-only specialist for a user-selected filesystem path, with independent Access, Integrity, Usage and Hex views and explicit recursive operations.
 
-Current release: **0.1.7**
+Current release: **0.2.8**
 
 Repository: <https://github.com/linspectacles/path-inspector>
 

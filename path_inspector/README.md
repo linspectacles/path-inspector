@@ -1,4 +1,4 @@
-# Path Inspector 0.1.7
+# Path Inspector 0.2.8
 
 Path Inspector is a read-only LinSpectacles applet for deliberately selected filesystem objects.
 
@@ -96,3 +96,65 @@ writer. Existing Plain Text, CSV, JSON and Markdown content is retained.
 Inspected paths and inode aliases from the active target and completed tab
 inventories cannot be selected as export destinations. Failed writes leave the
 prior destination untouched and discard temporary output.
+
+## 0.1.8 — Integrity source consistency
+
+Regular-file SHA-256, ELF identity/build-ID parsing and package-recorded digest
+checks now use the same read-only verified file descriptor per inspection.
+The opened file, its original pathname and its enumeration identity are
+revalidated for replacement or modification, including size, mtime and ctime.
+Integrity workers also bind their result to the selected target identity;
+recursive scans account for changed individual entries as errors rather
+than successful inspections. Cancellation keeps the previous completed
+snapshot. Existing package-provider verification semantics, other tabs,
+exports and the Hex reader remain unchanged.
+
+## 0.1.9 — Strings and extended-attribute correctness
+
+Strings now reads through the existing verified Integrity source, uses a 512-byte
+maximum preview per printable run, preserves the observed length and offset,
+and distinguishes scan-boundary partial strings from completed strings. The
+existing tab-printable rule, scan/result bounds and cancellation remain intact.
+Strings workers reject results for a replaced or modified selected inventory
+file, including when the overall target is an unchanged directory.
+
+Extended Attributes prefers descriptor-backed access to regular files when
+available, retains non-following pathname access for symlinks or unreadable
+files, and checks object identity across attribute reads. Binary values and
+trailing NUL bytes are displayed without loss. The existing Name/Bytes/Value
+dialog is unchanged.
+
+## 0.2.6 — ELF and metadata interpretation consistency
+
+Integrity and Hex Metadata (F4) now use the same pure, bounded ELF header
+interpretation for class, byte order, object type and architecture. Valid
+ELF32/ELF64, little/big endian, and the established MIPS, PowerPC,
+PowerPC64, LoongArch and other machine mappings are handled consistently.
+Truncated or malformed ELF headers and program-header tables are explicitly
+reported as invalid instead of guessing architecture or endian fields.
+Integrity retains GNU Build ID extraction, with bounds checks on ELF note
+payloads; Hex retains its existing OS/ABI display and independent F4 dialog.
+No other metadata formats or inspection capabilities were modified. The
+public root README is deliberately byte-for-byte frozen for later repackaging.
+
+## 0.2.7 — ELF header validation closure
+
+Both Integrity and Hex Metadata (F4) reject non-current `EI_VERSION` and
+`e_version` values, incorrect ELF32/ELF64 declared header sizes, and
+out-of-bounds or inconsistent section-header tables. Extended ELF section
+and program-header numbering is interpreted from bounded section-header
+entry zero where needed. Existing source identity checks and GNU Build ID
+handling remain unchanged. The public root README was changed **only** on
+its `Current release` line from 0.1.7 to 0.2.7, as expressly authorised.
+
+
+## 0.2.8 — reserved ELF extended-numbering encoding correction
+
+The shared ELF parser rejects reserved *direct* section count values
+(`e_shnum` at or above `SHN_LORESERVE`) and reserved *direct* section-name
+indexes (`e_shstrndx` from `SHN_LORESERVE` to below `SHN_XINDEX`). Legitimate
+extended section counts via `e_shnum=0`/section-zero `sh_size`, and extended
+section-name indexes via `SHN_XINDEX`/section-zero `sh_link`, remain supported.
+Integrity and Hex Metadata continue to share the parser. No unrelated read,
+export, parsing, UI, or metadata functionality was changed. Root README
+updates only its canonical current-release line from 0.2.7 to 0.2.8.
