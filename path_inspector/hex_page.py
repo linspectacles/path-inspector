@@ -8,8 +8,6 @@ from __future__ import annotations
 
 import os
 import stat
-import json
-import tempfile
 from datetime import datetime
 from pathlib import Path
 
@@ -24,7 +22,7 @@ from PyQt6.QtWidgets import (
 
 from ._support import (ColumnVisibilityController, MetadataHighlighter,
                        NumericTableWidgetItem, apply_metadata_font,
-                       _export_schema, _plain_text_export, _csv_export, _markdown_export,
+                       export_records_dialog,
                        metadata_font_qss, TabStatusLabel, sources_metadata_stylesheet,
                        SOURCES_METADATA_ACCENT, SOURCES_METADATA_FOREGROUND)
 from .hex.byte_source import ByteSource, SourceChangedError, SOURCE_CHANGED_MESSAGE
@@ -583,53 +581,11 @@ class PathHexPage(QWidget):
         sections = {"Inspection": (f"Target: {self.target_path}\nMode: Hex\n"
                                    f"Scope: {'recursive' if snap.recursive else 'selected target only'}\n"
                                    f"Acquired: {snap.acquired_at.isoformat()}\nSymlinks followed: No")}
-        order, labels, clean = _export_schema(rows, columns)
-        filters = "Plain Text (*.txt);;CSV (*.csv);;JSON (*.json);;Markdown (*.md)"
-        filename, selected_filter = QFileDialog.getSaveFileName(
-            None, "Export Path Inspector — Hex", "path-inspector-hex.txt",
-            filters, "Plain Text (*.txt)")
-        if not filename:
-            return
-        if selected_filter.startswith("CSV"):
-            ext = ".csv"; content = _csv_export(order, labels, clean)
-        elif selected_filter.startswith("JSON"):
-            ext = ".json"; content = json.dumps({"applet": "Path Inspector — Hex",
-                                                  "items": clean, "sections": sections},
-                                                 indent=2, ensure_ascii=False) + "\n"
-        elif selected_filter.startswith("Markdown"):
-            ext = ".md"; content = _markdown_export("Path Inspector — Hex", order, labels, clean, sections)
-        else:
-            ext = ".txt"; content = _plain_text_export("Path Inspector — Hex", order, labels, clean, sections)
-        path = Path(filename).expanduser()
-        if not path.suffix:
-            path = path.with_suffix(ext)
-        # Never allow an inventory export to overwrite an inspected pathname or
-        # any same-inode hardlink/symlink alias. The write itself is transactional.
-        if any(os.path.abspath(rec.path) == os.path.abspath(path) for rec in snap.records):
-            QMessageBox.warning(self, "Export", "Export cannot overwrite a file in the Hex inventory.")
-            return
-        try:
-            target_stat = path.stat() if path.exists() or path.is_symlink() else None
-            if target_stat is not None and any((rec.device, rec.inode) ==
-                                               (target_stat.st_dev, target_stat.st_ino)
-                                               for rec in snap.records):
-                QMessageBox.warning(self, "Export", "Export cannot overwrite an alias of a file in the Hex inventory.")
-                return
-            temp_name = None
-            try:
-                fd, temp_name = tempfile.mkstemp(prefix=".path-inspector-hex-", dir=str(path.parent))
-                with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                    handle.write(content)
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                os.replace(temp_name, path)
-                temp_name = None
-            finally:
-                if temp_name is not None:
-                    try: os.unlink(temp_name)
-                    except OSError: pass
-        except OSError as exc:
-            QMessageBox.critical(self, "Export", f"Could not write the export:\n{exc}")
+        path = export_records_dialog(
+            self, "Path Inspector — Hex", rows, columns=columns, sections=sections,
+            protected_sources=self.owner._protected_export_sources(),
+        )
+        if path is None:
             return
         self.set_status(f"Exported {len(rows):,} visible Hex inventory records to {path}")
 

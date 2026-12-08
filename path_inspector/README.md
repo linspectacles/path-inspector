@@ -1,4 +1,4 @@
-# Path Inspector 0.1.6
+# Path Inspector 0.1.7
 
 Path Inspector is a read-only LinSpectacles applet for deliberately selected filesystem objects.
 
@@ -88,3 +88,11 @@ The hexadecimal reader's separate Appearance colour settings remain unchanged.
 
 In About, the word **Beespector** preceding “technology” now links to
 <https://github.com/brunonlinespace/beespector>.
+
+## 0.1.7 — Export safety convergence
+
+All four tabs now use the same protected, same-directory temporary-file export
+writer. Existing Plain Text, CSV, JSON and Markdown content is retained.
+Inspected paths and inode aliases from the active target and completed tab
+inventories cannot be selected as export destinations. Failed writes leave the
+prior destination untouched and discard temporary output.

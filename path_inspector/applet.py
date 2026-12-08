@@ -41,7 +41,7 @@ from .path_data import (
 
 APPLET_ID = "linspectacles-path-inspector"
 APPLET_NAME = "Path Inspector"
-APPLET_VERSION = "0.1.6"
+APPLET_VERSION = "0.1.7"
 APPLET_AUTHOR = "brunonlinespace"
 APPLET_EDITOR = "brunonlinespace"
 APPLET_PUBLISHER = "brunonlinespace"
@@ -1249,6 +1249,24 @@ class PathInspectorTab(QWidget):
         return True
     def _error(self,title,exc):QMessageBox.warning(self,title,str(exc)); self.set_status(f"{title}: {exc}")
 
+    def _protected_export_sources(self):
+        """All current inspected source identities, including hidden inventory rows."""
+        sources = []
+        if self.identity is not None:
+            sources.append((self.identity.path, self.identity.device_id, self.identity.inode))
+        for mode in MODES:
+            snapshot = self.snapshots.get(mode) or {}
+            for record in snapshot.get("records", ()):
+                path = record.get("path") if isinstance(record, dict) else getattr(record, "path", None)
+                device = record.get("device_id") if isinstance(record, dict) else getattr(record, "device_id", None)
+                inode = record.get("inode") if isinstance(record, dict) else getattr(record, "inode", None)
+                if path:
+                    sources.append((path, device, inode))
+        if self.hex_page.snapshot is not None:
+            for record in self.hex_page.snapshot.records:
+                sources.append((record.path, record.device, record.inode))
+        return sources
+
     def export_active_mode(self):
         if self.active_tab == "hex":
             self.hex_page.export_inventory()
@@ -1265,7 +1283,7 @@ class PathInspectorTab(QWidget):
                 item[key]=value
             display.append(item)
         snap=self.snapshots.get(self.mode) or {}; sections={"Inspection":f"Target: {self.target_path}\nMode: {MODE_TITLES[self.mode]}\nOperation: {snap.get('operation','')}\nAcquired: {snap.get('acquired_at','')}\nSymlinks followed: No\nRecursive device boundary: starting st_dev"}
-        path=export_records_dialog(self,f"Path Inspector — {MODE_TITLES[self.mode]}",display,columns=cols,sections=sections)
+        path=export_records_dialog(self,f"Path Inspector — {MODE_TITLES[self.mode]}",display,columns=cols,sections=sections,protected_sources=self._protected_export_sources())
         if path is not None:self.set_status(f"Exported {len(display)} visible {MODE_TITLES[self.mode].lower()} records to {path}")
 
     def show_options(self):PathOptionsDialog(self).exec()

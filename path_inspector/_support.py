@@ -7,7 +7,9 @@
 import csv
 import io
 import json
+import os
 import re
+import tempfile
 from pathlib import Path
 
 try:
@@ -368,7 +370,83 @@ def _markdown_export(title, order, labels, records, sections):
     return "\n".join(lines).rstrip() + "\n"
 
 
-def export_records_dialog(parent, title, records, columns=None, sections=None):
+
+class ExportSourceConflict(ValueError):
+    """The selected destination names an inspected filesystem object."""
+
+
+def _export_source_index(protected_sources):
+    """Capture paths and inode identities from completed inspection snapshots.
+
+    Each entry is (pathname, device, inode); absent identity fields are allowed.
+    Recorded identities protect hard-link aliases even if an inventoried pathname
+    was renamed after its inspection.
+    """
+    paths, identities = set(), set()
+    for source_path, device, inode in protected_sources or ():
+        if source_path:
+            paths.add(os.path.normcase(os.path.abspath(os.path.expanduser(os.fspath(source_path)))))
+        if device is not None and inode is not None and int(inode) > 0:
+            identities.add((int(device), int(inode)))
+    return paths, identities
+
+
+def _verify_export_target(path, source_index):
+    """Refuse the same pathname or the same inode, including existing aliases.
+
+    Both lstat and stat are relevant: an inventoried symlink is an inspected
+    object in its own right, while a symlink-to-file may alias a regular source.
+    """
+    paths, identities = source_index
+    text = os.fspath(path)
+    lexical = os.path.normcase(os.path.abspath(os.path.expanduser(text)))
+    real = os.path.normcase(os.path.realpath(lexical))
+    if lexical in paths or real in paths:
+        raise ExportSourceConflict("Export cannot overwrite an inspected path or its alias.")
+    for candidate in (lexical, real):
+        for follow in (False, True):
+            try:
+                st = os.stat(candidate, follow_symlinks=follow)
+            except FileNotFoundError:
+                continue
+            if (st.st_dev, st.st_ino) in identities:
+                raise ExportSourceConflict("Export cannot overwrite an inspected file or its alias.")
+    return Path(real)
+
+
+def _atomic_export_text(path, content, protected_sources=()):
+    """Write UTF-8 output through a same-directory temporary file, atomically.
+
+    Resolve a permitted destination symlink to preserve the established
+    write-through behaviour instead of replacing that symlink itself.  This is
+    ordinary-user, best-effort filesystem protection, not an atomic snapshot of
+    other processes' concurrent changes.
+    """
+    chosen = Path(path).expanduser()
+    source_index = _export_source_index(protected_sources)
+    destination = _verify_export_target(chosen, source_index)
+    temp_path = None
+    try:
+        fd, temp_path = tempfile.mkstemp(prefix=".path-inspector-export-", dir=str(destination.parent))
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        # Check again immediately before replacing the destination.
+        if _verify_export_target(chosen, source_index) != destination:
+            raise ExportSourceConflict("The export destination changed during writing.")
+        os.replace(temp_path, destination)
+        temp_path = None
+    finally:
+        if temp_path is not None:
+            try:
+                os.unlink(temp_path)
+            except FileNotFoundError:
+                pass
+    return chosen
+
+
+def export_records_dialog(parent, title, records, columns=None, sections=None, protected_sources=()):
     """Export already-collected applet data. Plain text is the default format."""
     order, labels, clean_records = _export_schema(records, columns)
     filters = (
@@ -410,11 +488,12 @@ def export_records_dialog(parent, title, records, columns=None, sections=None):
     if not path.suffix:
         path = path.with_suffix(extension)
     try:
-        path.write_text(text, encoding="utf-8")
-    except OSError as exc:
+        return _atomic_export_text(path, text, protected_sources)
+    except ExportSourceConflict as exc:
+        QMessageBox.warning(parent, "Export", str(exc))
+    except (OSError, ValueError) as exc:
         QMessageBox.critical(parent, "Export", f"Could not write the export:\n{exc}")
-        return None
-    return path
+    return None
 
 
 class BaseInspectorTab(QWidget):
