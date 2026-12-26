@@ -28,7 +28,6 @@ from ._support import (
     ColumnVisibilityController, MetadataHighlighter, NumericTableWidgetItem,
     STANDALONE_STYLESHEET, apply_metadata_font, export_records_dialog,
     metadata_font_qss, TabStatusLabel, sources_metadata_stylesheet,
-    SOURCES_METADATA_ACCENT, SOURCES_METADATA_FOREGROUND,
 )
 from .selinux_context import check_selinux_context
 from .hex_page import PathHexPage, COLOUR_MODES
@@ -41,7 +40,7 @@ from .path_data import (
 
 APPLET_ID = "linspectacles-path-inspector"
 APPLET_NAME = "Path Inspector"
-APPLET_VERSION = "0.2.8"
+APPLET_VERSION = "0.3.0"
 APPLET_AUTHOR = "brunonlinespace"
 APPLET_EDITOR = "brunonlinespace"
 APPLET_PUBLISHER = "brunonlinespace"
@@ -142,6 +141,10 @@ class OperationThread(QThread):
 
     def request_cancel(self):
         self._cancel.set()
+
+    @property
+    def cancel_requested(self):
+        return self._cancel.is_set()
 
     def run(self):
         try:
@@ -489,6 +492,7 @@ class PathInspectionPage(QWidget):
             self.action_buttons.append(button)
         self.stop_btn = QPushButton("Stop")
         self.stop_btn.setEnabled(False)
+        self.stop_btn.setVisible(False)
         self.stop_btn.clicked.connect(owner.stop_operation)
         actions.addStretch(1)
         actions.addWidget(self.stop_btn)
@@ -599,6 +603,7 @@ class PathInspectorTab(QWidget):
         top.addStretch(1)
         self.clear_path_btn = QPushButton("Clear Path")
         self.clear_path_btn.setEnabled(False)
+        self.clear_path_btn.setVisible(False)
         self.clear_path_btn.clicked.connect(self.clear_path)
         top.addWidget(self.clear_path_btn)
         self.choose_btn = QPushButton("Choose…")
@@ -648,6 +653,9 @@ class PathInspectorTab(QWidget):
         finally:
             self._configuring = False
         self.hex_page = PathHexPage(self)
+        app = QApplication.instance()
+        if app is not None:
+            app.aboutToQuit.connect(self.hex_page.shutdown_scan)
         self.tabs.addTab(self.hex_page, MODE_TITLES["hex"])
         self._bind_page(start_mode)
         self.tabs.setCurrentIndex(ALL_TABS.index(self.active_tab))
@@ -828,9 +836,34 @@ class PathInspectorTab(QWidget):
         for b,(text,slot) in zip(self.action_buttons,configs):
             b.setText(text)
             b.setVisible(text not in directory_only or directory_target)
-            b.setEnabled(bool(self.identity) and self._worker is None)
+            b.setEnabled(bool(self.identity) and self._worker is None
+                         and not (hasattr(self, "hex_page") and self.hex_page._scanning))
             b.clicked.connect(slot)
-        self.stop_btn.setEnabled(self._worker is not None)
+        # Every tab exposes Stop only while a cancellable operation exists.
+        self._sync_stop_controls()
+
+    def _update_clear_path_control(self):
+        available = bool(self.target_path and self.identity is not None
+                         and self._worker is None and not self.hex_page._scanning)
+        self.clear_path_btn.setEnabled(available)
+        self.clear_path_btn.setVisible(available)
+
+    def _sync_stop_controls(self):
+        """Keep Stop available on whichever tab is selected during an operation."""
+        hex_page = getattr(self, "hex_page", None)
+        active_worker = self._worker
+        active_hex = bool(hex_page is not None and hex_page._scanning)
+        active = active_worker is not None or active_hex
+        cancel_requested = (
+            (active_worker is not None and active_worker.cancel_requested)
+            or (active_hex and hex_page.cancel_requested)
+        )
+        for page in self.pages.values():
+            page.stop_btn.setVisible(active)
+            page.stop_btn.setEnabled(active and not cancel_requested)
+        if hex_page is not None:
+            hex_page.stop_btn.setVisible(active)
+            hex_page.stop_btn.setEnabled(active and not cancel_requested)
 
     def choose_target(self):
         dlg=ChooseTargetDialog(self)
@@ -856,7 +889,7 @@ class PathInspectorTab(QWidget):
         self.hex_page.target_changed("", None)
         for mode in MODES:
             self.set_status("Ready — choose a file or folder to inspect.", mode=mode)
-        self.clear_path_btn.setEnabled(False)
+        self._update_clear_path_control()
 
     def set_target(self,path:str,inspect=False):
         if self._worker is not None or (hasattr(self, "hex_page") and self.hex_page._scanning):
@@ -864,7 +897,7 @@ class PathInspectorTab(QWidget):
             return
         ident=inspect_identity(path)
         self.target_path=ident.path; self.identity=ident; self.target_label.setText(self.target_path)
-        self.clear_path_btn.setEnabled(True)
+        self._update_clear_path_control()
         self.follow_btn.setVisible(ident.object_type=="Symlink"); self.follow_btn.setEnabled(ident.object_type=="Symlink" and ident.target_exists is not False)
         self.snapshots={m:None for m in MODES}
         for m in MODES:
@@ -1183,6 +1216,7 @@ class PathInspectorTab(QWidget):
         return str(p or self.target_path)
 
     def refresh_active(self):
+        if self.hex_page._scanning: return
         if self.active_tab == "hex":
             if not self.target_path:
                 QMessageBox.information(self, APPLET_NAME, "Choose a file or folder first.")
@@ -1215,7 +1249,7 @@ class PathInspectorTab(QWidget):
             else:self.inspect_usage_basic()
 
     def _start_worker(self,context,operation,on_result,publish_snapshot=True,*,selected_source_path=None):
-        if self._worker:return
+        if self._worker or self.hex_page._scanning:return
         source_signature = None
         if context in ("integrity-verify", "integrity-recursive"):
             try:
@@ -1242,8 +1276,9 @@ class PathInspectorTab(QWidget):
         worker.finished.connect(lambda:self._worker_finished(worker))
         self._worker_origin_mode=self.mode; self._worker_target_path=self.target_path
         self.choose_btn.setEnabled(False); self.refresh_btn.setEnabled(False)
-        self.clear_path_btn.setEnabled(False)
+        self._update_clear_path_control()
         self._sync_all_actions()
+        self._sync_stop_controls()
         self.set_status(f"Running {context.replace('-',' ')}…", mode=self._worker_origin_mode); worker.start()
 
     def _worker_progress(self,count,path):
@@ -1291,10 +1326,16 @@ class PathInspectorTab(QWidget):
         self._worker_target_signature=None
         self._worker_selected_source=None; self._worker_selected_signature=None
         self.choose_btn.setEnabled(True); self.refresh_btn.setEnabled(True)
-        self.clear_path_btn.setEnabled(bool(self.target_path))
+        self._update_clear_path_control()
         self._sync_all_actions()
+        self._sync_stop_controls()
     def stop_operation(self):
-        if self._worker:self._worker.request_cancel(); self.set_status("Stopping operation…", mode=self._worker_origin_mode)
+        if self._worker is not None:
+            self._worker.request_cancel()
+            self.set_status("Stopping operation…", mode=self._worker_origin_mode)
+        elif self.hex_page._scanning:
+            self.hex_page.request_cancel()
+        self._sync_stop_controls()
 
     def _require_target(self):
         if self.identity and self.target_path and os.path.lexists(self.target_path):return True
@@ -1388,12 +1429,8 @@ class PathInspectorTab(QWidget):
             self.settings.setValue("details_orientation", orientation)
 
     def _style_page(self, page):
-        # Metadata Details follows the Sources tab, independently of Hex canvas colours.
-        page.info.setStyleSheet(sources_metadata_stylesheet(self._metadata_font))
-        page.highlighter.set_colors(
-            QColor(SOURCES_METADATA_ACCENT), QColor(SOURCES_METADATA_FOREGROUND),
-            QColor(SOURCES_METADATA_ACCENT)
-        )
+        page.info.setStyleSheet("QTextEdit { " + f"background:{self._text_bg}; color:{self._text_fg}; border:1px solid #666; {metadata_font_qss(self._metadata_font)} " + "}")
+        page.highlighter.set_colors(self._key_color, self._value_color, self._heading_color)
 
     def _update_info_style(self):
         for page in self.pages.values():
@@ -1423,6 +1460,7 @@ class PathInspectorTab(QWidget):
     def export_current_data(self):self.export_active_mode()
 
     def closeEvent(self, event):
+        self.hex_page.shutdown_scan()
         self.hex_page.release_source()
         super().closeEvent(event)
 

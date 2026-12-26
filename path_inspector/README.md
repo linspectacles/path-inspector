@@ -1,4 +1,4 @@
-# Path Inspector 0.2.8
+# Path Inspector 0.3.0
 
 Path Inspector is a read-only LinSpectacles applet for deliberately selected filesystem objects.
 
@@ -158,3 +158,29 @@ section-name indexes via `SHN_XINDEX`/section-zero `sh_link`, remain supported.
 Integrity and Hex Metadata continue to share the parser. No unrelated read,
 export, parsing, UI, or metadata functionality was changed. Root README
 updates only its canonical current-release line from 0.2.7 to 0.2.8.
+
+## 0.2.9 — Restore canonical LinSpectacles Metadata Details appearance
+
+Restores the pre-0.1.6 LinSpectacles Metadata Details presentation in the
+Access, Integrity and Usage panels and the Hex Metadata (F4) dialog. The
+background, foreground, border and syntax-highlight colours again follow the
+existing host-provided metadata/theme settings; Hex F4 uses the same palette
+and metadata font as the other Metadata Details views. This reverses the
+unauthorised 0.1.6 Sources-colour substitution. Options → Sources retains its
+independent styling unchanged. No inspection, exports, Hex byte rendering,
+layout, status geometry or other functionality changed. The root README was
+updated only on its canonical release-version line.
+
+
+## 0.3.0 — Contextual controls and Hex F4 presentation
+
+Hex Metadata (F4), a separate dialog, now uses the established Options →
+Sources text palette; Access, Integrity and Usage Metadata Details remain
+on the canonical LinSpectacles host-controlled palette. Clear Path is visible
+only with an actionable selected target and no active scan. Stop appears only
+while a cancellable operation is active, on whichever tab is open. Directory
+Hex inventories run through a cancellable background thread with tab-local
+progress instead of a modal progress dialog. Cancel preserves the prior
+completed Hex snapshot. The original Hex inventory safety limits, folder
+scope prompt, non-following/same-device traversal, file-first inspection,
+metadata and byte-reading behaviour remain unchanged.

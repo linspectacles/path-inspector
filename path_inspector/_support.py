@@ -121,7 +121,7 @@ def metadata_font_qss(font):
     )
 
 
-# Canonical Sources-tab text presentation, also used by Metadata Details.
+# Options → Sources text presentation (separate from Metadata Details).
 SOURCES_METADATA_BACKGROUND = "#151719"
 SOURCES_METADATA_FOREGROUND = "#dcdcdc"
 SOURCES_METADATA_BORDER = "#333333"

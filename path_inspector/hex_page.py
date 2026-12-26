@@ -8,22 +8,23 @@ from __future__ import annotations
 
 import os
 import stat
+import threading
 from datetime import datetime
 from pathlib import Path
 
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt, QThread, pyqtSignal
 from PyQt6.QtGui import QColor, QTextCursor
 from PyQt6.QtWidgets import (
-    QAbstractItemView, QApplication, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
+    QAbstractItemView, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
     QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox,
-    QProgressDialog, QPushButton, QSplitter, QTableWidget, QTableWidgetItem,
+    QPushButton, QSplitter, QTableWidget, QTableWidgetItem,
     QTextEdit, QVBoxLayout, QWidget,
 )
 
 from ._support import (ColumnVisibilityController, MetadataHighlighter,
                        NumericTableWidgetItem, apply_metadata_font,
                        export_records_dialog,
-                       metadata_font_qss, TabStatusLabel, sources_metadata_stylesheet,
+                       TabStatusLabel, sources_metadata_stylesheet,
                        SOURCES_METADATA_ACCENT, SOURCES_METADATA_FOREGROUND)
 from .hex.byte_source import ByteSource, SourceChangedError, SOURCE_CHANGED_MESSAGE
 from .hex.hex_data import FileRecord, FileSnapshot, scan_folder
@@ -67,7 +68,7 @@ def _safe_text(value):
 
 
 class HexMetadataDialog(QDialog):
-    """Hex-only file metadata using the canonical Sources-tab colours."""
+    """Hex-only F4 dialog in the independent Options → Sources text palette."""
 
     def __init__(self, page: "PathHexPage", metadata_text: str):
         super().__init__(page)
@@ -84,10 +85,9 @@ class HexMetadataDialog(QDialog):
         font = page.owner._metadata_font
         apply_metadata_font(view, font.toString())
         self.highlighter = MetadataHighlighter(view.document())
-        self.highlighter.set_colors(
-            QColor(SOURCES_METADATA_ACCENT), QColor(SOURCES_METADATA_FOREGROUND),
-            QColor(SOURCES_METADATA_ACCENT)
-        )
+        self.highlighter.set_colors(QColor(SOURCES_METADATA_ACCENT),
+                                    QColor(SOURCES_METADATA_FOREGROUND),
+                                    QColor(SOURCES_METADATA_ACCENT))
         view.setStyleSheet(sources_metadata_stylesheet(font, "QTextEdit#pathHexMetadata"))
         view.setPlainText(metadata_text)
         view.moveCursor(QTextCursor.MoveOperation.Start)
@@ -95,6 +95,44 @@ class HexMetadataDialog(QDialog):
         close = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         close.rejected.connect(self.reject)
         root.addWidget(close)
+
+
+class HexScanThread(QThread):
+    """Cancellable directory inventory using the existing bounded scanner."""
+    resultReady = pyqtSignal(object)
+    failed = pyqtSignal(str)
+    progress = pyqtSignal(int, int)
+    cancelled = pyqtSignal()
+
+    def __init__(self, path: str, recursive: bool, parent=None):
+        super().__init__(parent)
+        self.path = path
+        self.recursive = recursive
+        self._cancel = threading.Event()
+
+    @property
+    def cancel_requested(self):
+        return self._cancel.is_set()
+
+    def request_cancel(self):
+        self._cancel.set()
+
+    def run(self):
+        try:
+            snap = scan_folder(
+                self.path, recursive=self.recursive,
+                cancelled=self._cancel.is_set,
+                progress=lambda files, dirs: self.progress.emit(int(files), int(dirs)),
+            )
+            if self._cancel.is_set() or snap.cancelled:
+                self.cancelled.emit()
+            else:
+                self.resultReady.emit(snap)
+        except Exception as exc:
+            if self._cancel.is_set():
+                self.cancelled.emit()
+            else:
+                self.failed.emit(f"{type(exc).__name__}: {exc}")
 
 
 class PathHexPage(QWidget):
@@ -112,6 +150,8 @@ class PathHexPage(QWidget):
         self.visible_records: list[FileRecord] = []
         self.last_recursive = False
         self._scanning = False
+        self._scan_worker: HexScanThread | None = None
+        self._scan_target_signature = None
         self._rendering = False
         settings = owner.settings
         try:
@@ -145,6 +185,11 @@ class PathHexPage(QWidget):
         self.metadata_btn.clicked.connect(self.show_metadata)
         actions.addWidget(self.metadata_btn)
         actions.addStretch(1)
+        self.stop_btn = QPushButton("Stop")
+        self.stop_btn.setVisible(False)
+        self.stop_btn.setEnabled(False)
+        self.stop_btn.clicked.connect(owner.stop_operation)
+        actions.addWidget(self.stop_btn)
         root.addLayout(actions)
 
         filters = QHBoxLayout()
@@ -236,7 +281,8 @@ class PathHexPage(QWidget):
 
     def _sync_actions(self):
         kind = self.owner.identity.object_type if self.owner.identity else None
-        self.inspect_btn.setEnabled(bool(kind in ("File", "Directory")) and not self._scanning)
+        self.inspect_btn.setEnabled(bool(kind in ("File", "Directory")) and not self._scanning
+                                    and self.owner._worker is None)
         self.metadata_btn.setEnabled(self.source is not None and not self.error_text and not self._scanning)
 
     @staticmethod
@@ -304,74 +350,136 @@ class PathHexPage(QWidget):
             return
         self._scan(recursive=(answer == QMessageBox.StandardButton.Yes))
 
+    @staticmethod
+    def _target_signature(path: str, kind: str):
+        st = os.lstat(path)
+        identity = (st.st_dev, st.st_ino, stat.S_IFMT(st.st_mode))
+        if kind == "File":
+            return identity + (st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+        return identity
+
+    def _commit_snapshot(self, snap: FileSnapshot, recursive: bool):
+        """Publish only a completed/limited scan; never publish cancelled rows."""
+        self.snapshot = snap
+        self.last_recursive = bool(recursive and self.owner.identity.object_type == "Directory")
+        self.selected_key = None
+        self.error_text = ""
+        self.release_source()
+        self._render()
+        extras = []
+        if snap.limited: extras.append("scan limit reached — partial inventory")
+        if snap.inaccessible: extras.append(f"{snap.inaccessible:,} inaccessible")
+        if snap.vanished: extras.append(f"{snap.vanished:,} vanished")
+        if not self.error_text:
+            self.set_status(f"{len(snap.records):,} files inventoried; {snap.directories:,} directories visited; "
+                            + ("recursive" if self.last_recursive else "selected target only")
+                            + ("; " + "; ".join(extras) if extras else ""))
+
     def _scan(self, recursive: bool):
-        """Inspect selected Path target; only file metadata is read during scan."""
-        if self._scanning or not self.owner.identity or not self.target_path:
+        """Inspect selected Path target, using a worker for directory inventory."""
+        if (self._scanning or self.owner._worker is not None
+                or not self.owner.identity or not self.target_path):
             return
         kind = self.owner.identity.object_type
         if kind not in ("File", "Directory"):
             self.set_status("Hex requires a regular file or directory target.")
             return
-        old = self.snapshot
-        self._scanning = True
-        self.owner.choose_btn.setEnabled(False)
-        self.owner.refresh_btn.setEnabled(False)
-        self.owner.clear_path_btn.setEnabled(False)
-        self.owner.tabs.tabBar().setEnabled(False)
-        self._sync_actions()
-        try:
-            if kind == "File":
+        if kind == "File":
+            # Preserve the immediate, single-row file inventory behaviour.
+            try:
                 record = self._record_for_file(self.target_path)
                 snap = FileSnapshot(self.target_path, False, datetime.now().astimezone(),
                                     (record,), 0, 0, 0, 0, False, False)
-            else:
-                progress = QProgressDialog("Scanning regular files...", "Cancel", 0, 0, self)
-                progress.setWindowTitle("Inspect Hex — Path Inspector")
-                progress.setWindowModality(Qt.WindowModality.WindowModal)
-                progress.setMinimumDuration(300)
-                def report(nfiles, ndirs):
-                    progress.setLabelText(f"Inventoried {nfiles:,} files in {ndirs:,} directories...")
-                    QApplication.processEvents()
-                try:
-                    snap = scan_folder(self.target_path, recursive=recursive,
-                                       cancelled=progress.wasCanceled, progress=report)
-                finally:
-                    progress.close()
-            if snap.cancelled:
-                self.set_status("Hex inspection cancelled; previous inventory preserved.")
-                return
-            # Results commit only when a complete (or explicitly limited) scan ends.
-            self.snapshot = snap
-            self.last_recursive = bool(recursive and kind == "Directory")
-            self.selected_key = None
-            self.error_text = ""
-            self.release_source()
-            self._render()
-            extras = []
-            if snap.limited: extras.append("scan limit reached — partial inventory")
-            if snap.inaccessible: extras.append(f"{snap.inaccessible:,} inaccessible")
-            if snap.vanished: extras.append(f"{snap.vanished:,} vanished")
-            if not self.error_text:
-                self.set_status(f"{len(snap.records):,} files inventoried; {snap.directories:,} directories visited; "
-                                + ("recursive" if self.last_recursive else "selected target only")
-                                + ("; " + "; ".join(extras) if extras else ""))
+                self._commit_snapshot(snap, False)
+            except (OSError, ValueError) as exc:
+                self._scan_error(str(exc))
+            return
+
+        try:
+            signature = self._target_signature(self.target_path, kind)
+            worker = HexScanThread(self.target_path, recursive, self)
         except (OSError, ValueError) as exc:
-            self.set_status(f"Hex inventory failed: {exc}")
-            QMessageBox.warning(self, "Inspect Hex — Path Inspector", str(exc))
-            # Preserve the previous completed inventory on a failed acquisition.
-            # Never keep a stale byte source bound after the target has changed.
-            if self.source is not None:
-                try:
-                    self.source.verify_unchanged()
-                except (OSError, ValueError, SourceChangedError) as stale:
-                    self._invalidate(str(stale))
-        finally:
-            self._scanning = False
-            self.owner.choose_btn.setEnabled(True)
-            self.owner.refresh_btn.setEnabled(True)
-            self.owner.clear_path_btn.setEnabled(bool(self.owner.target_path))
-            self.owner.tabs.tabBar().setEnabled(True)
-            self._sync_actions()
+            self._scan_error(str(exc))
+            return
+        self._scan_worker = worker
+        self._scan_target_signature = signature
+        self._scanning = True
+        worker.progress.connect(lambda files, dirs: self._scan_progress(worker, files, dirs))
+        worker.resultReady.connect(lambda snap: self._scan_result(worker, snap))
+        worker.failed.connect(lambda message: self._scan_failed(worker, message))
+        worker.cancelled.connect(lambda: self._scan_cancelled(worker))
+        worker.finished.connect(lambda: self._scan_finished(worker))
+        self.owner.choose_btn.setEnabled(False)
+        self.owner.refresh_btn.setEnabled(False)
+        self._sync_actions()
+        self.owner._update_clear_path_control()
+        self.owner._sync_all_actions()
+        self.owner._sync_stop_controls()
+        self.set_status("Hex inventory running…")
+        worker.start()
+
+    def _scan_progress(self, worker, files: int, dirs: int):
+        if worker is self._scan_worker and not worker.cancel_requested:
+            self.set_status(f"Hex inventory… {files:,} files in {dirs:,} directories visited.")
+
+    def _scan_result(self, worker, snap: FileSnapshot):
+        if worker is not self._scan_worker or worker.cancel_requested or snap.cancelled:
+            return
+        try:
+            current = self._target_signature(worker.path, "Directory")
+        except OSError:
+            current = None
+        if (self.target_path != worker.path or current != self._scan_target_signature):
+            self.set_status("Discarded Hex inventory: selected target changed during inspection.")
+            return
+        self._commit_snapshot(snap, worker.recursive)
+
+    def _scan_failed(self, worker, message: str):
+        if worker is self._scan_worker:
+            self._scan_error(message)
+
+    def _scan_error(self, message: str):
+        self.set_status(f"Hex inventory failed: {message}")
+        QMessageBox.warning(self, "Inspect Hex — Path Inspector", message)
+        # A failed scan preserves its previous completed inventory.
+        if self.source is not None:
+            try:
+                self.source.verify_unchanged()
+            except (OSError, ValueError, SourceChangedError) as stale:
+                self._invalidate(str(stale))
+
+    def _scan_cancelled(self, worker):
+        if worker is self._scan_worker:
+            self.set_status("Hex inspection cancelled; previous inventory preserved.")
+
+    @property
+    def cancel_requested(self):
+        return bool(self._scan_worker and self._scan_worker.cancel_requested)
+
+    def request_cancel(self):
+        if self._scan_worker is not None:
+            self._scan_worker.request_cancel()
+            self.set_status("Stopping Hex inventory…")
+
+    def _scan_finished(self, worker):
+        if worker is not self._scan_worker:
+            return
+        self._scan_worker = None
+        self._scan_target_signature = None
+        self._scanning = False
+        worker.deleteLater()
+        self.owner.choose_btn.setEnabled(True)
+        self.owner.refresh_btn.setEnabled(True)
+        self._sync_actions()
+        self.owner._update_clear_path_control()
+        self.owner._sync_all_actions()
+        self.owner._sync_stop_controls()
+
+    def shutdown_scan(self):
+        """Prevent destruction of a live directory scan thread on applet exit."""
+        if self._scan_worker is not None and self._scan_worker.isRunning():
+            self._scan_worker.request_cancel()
+            self._scan_worker.wait()
 
     def refresh_target(self, identity=None):
         """Global Refresh reapplies the last explicit Hex inspection scope."""
@@ -620,5 +728,6 @@ class PathHexPage(QWidget):
         self.status_lbl.set_status_colors(background, foreground)
 
     def closeEvent(self, event):
+        self.shutdown_scan()
         self.release_source()
         super().closeEvent(event)
