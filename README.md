@@ -178,8 +178,8 @@ GNU General Public License v3.0 or later. See [`LICENSE`](LICENSE).
 
 - Official Repository: <https://github.com/linspectacles/path-inspector>
 - Issues: <https://github.com/linspectacles/path-inspector/issues>
+- Applet Catalogue: <https://github.com/linspectacles/>
 - LinSpectacles Hub: <https://github.com/linspectacles/linspectacles-hub>
-- Official Catalogue: <https://github.com/linspectacles/>
 
 <p align="center">
   <a href="https://github.com/linspectacles/path-inspector">
