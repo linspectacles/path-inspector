@@ -9,9 +9,9 @@ Current release: **0.3.0**
 Repository: <https://github.com/linspectacles/path-inspector>
 
 <p align="center">
-  <a href="https://github.com/linspectacles/linspectacles/blob/main/screenshots/applets/path-inspector.png">
+  <a href="https://linspectacles.github.io/screenshots/applets/path-inspector.png">
     <img
-      src="https://raw.githubusercontent.com/linspectacles/linspectacles/main/screenshots/applets/path-inspector.png"
+      src="https://linspectacles.github.io/screenshots/applets/path-inspector.png"
       alt="Path Inspector screenshot"
       width="900"
     >
@@ -36,7 +36,7 @@ Access, Integrity and Usage are independent inventory tabs with independent snap
 - Bounded strings extraction as an explicit integrity-side inspection tool.
 - Explicit recursive content verification with progress/cancellation support.
 - **Usage** — apparent vs allocated bytes and immediate-child rows with recursive totals.
-- **Hex** — explicit regular-file inventory from a chosen file or folder, [Beespector](https://github.com/brunonlinespace/beespector)-derived virtualised byte reader, file signature detection and bounded embedded metadata through **Metadata... (F4)**.
+- **Hex** — explicit regular-file inventory from a chosen file or folder, [Beespector](https://github.com/pythoine/beespector)-derived virtualised byte reader, file signature detection and bounded embedded metadata through **Metadata... (F4)**.
 - Usage accounting deduplicates hard-linked files and reports inaccessible/vanished entries.
 - No treemap, cleanup action, Trash integration, global package-integrity inventory or SELinux policy evaluation.
 
@@ -176,11 +176,10 @@ GNU General Public License v3.0 or later. See [`LICENSE`](LICENSE).
 
 ## Links
 
-- LinSpectacles organisation: <https://github.com/linspectacles/>
-- LinSpectacles Hub: <https://github.com/linspectacles/linspectacles-hub>
-- LinSpectacles Fedora COPR: <https://copr.fedorainfracloud.org/coprs/brunonlinespace/linspectacles/>
-- Repository: <https://github.com/linspectacles/path-inspector>
+- Official Repository: <https://github.com/linspectacles/path-inspector>
 - Issues: <https://github.com/linspectacles/path-inspector/issues>
+- LinSpectacles Hub: <https://github.com/linspectacles/linspectacles-hub>
+- Official Catalogue: <https://github.com/linspectacles/>
 
 <p align="center">
   <a href="https://github.com/linspectacles/path-inspector">
